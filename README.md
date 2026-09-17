@@ -1,85 +1,153 @@
 # Sentinel
 
-Sentinel is a VS Code extension for local security analysis of JavaScript/TypeScript code.
-It combines built-in AST rules and Semgrep scanning, then exposes diagnostics, hover details,
-quick fixes, and a dashboard.
+**L'extension VS Code qui vous aide à écrire du code sécurisé, dès la première ligne.**
 
-## Main Features
+Sentinel analyse votre code JavaScript et TypeScript en temps réel, pendant que vous tapez. Dès qu'une vulnérabilité est détectée, elle est immédiatement soulignée, expliquée, et une correction adaptée à votre contexte vous est proposée.
 
-- Real-time file analysis while typing or on save/open.
-- Full-project analysis command.
-- Built-in detection rules:
-  - SQL Injection
-  - XSS
-  - Hardcoded Secrets
-  - Path Traversal
-  - Command Injection
-  - SSRF
-  - Prototype Pollution
-  - Weak Crypto
-- Semgrep integration (optional but enabled by default).
-- Quick fixes from code actions and dashboard actions.
-- Export reports in JSON/HTML/CSV.
+**Objectif :** Ne plus jamais déployer de code vulnérable sans le savoir.
 
-## Commands
+---
 
-- `Sentinel: Afficher le panneau de securite`
-- `Sentinel: Analyser le projet complet`
-- `Sentinel: Activer l'analyse automatique`
-- `Sentinel: Desactiver l'analyse automatique`
-- `Sentinel: Analyser le fichier actif`
-- `Sentinel: Exporter le rapport`
-- `Sentinel: Reinitialiser les diagnostics`
-- `Sentinel: Appliquer toutes les corrections du fichier`
-- `Sentinel: Desactiver une regle`
+## Le problème
 
-## Settings
+La plupart des outils de sécurité (SonarQube, SonarLint, ESLint, Semgrep) détectent les vulnérabilités, mais :
 
-- `sentinel.activationAutomatique`
-- `sentinel.delaiAnalyse`
-- `sentinel.reglesActives`
-- `sentinel.severiteMinimale`
-- `sentinel.activerCorrectionAuto`
-- `sentinel.ignorerFichiers`
-- `sentinel.dossierReglesExternes`
+- Ils ne corrigent pas automatiquement
+- Ils n'expliquent pas pourquoi le code est dangereux
+- Ils n'adaptent pas la correction au contexte du projet (Express, Prisma, MongoDB, React, etc.)
+- Ils interviennent trop tard dans le cycle de développement
 
-### External Rules Folder
+Résultat : le développeur sait qu'il y a un problème, mais il ne sait pas quoi écrire à la place.
 
-You can load external rules by setting `sentinel.dossierReglesExternes` to a folder that
-contains `.js`, `.cjs`, or `.mjs` files exporting one or many `RegleSecurite` objects.
+---
 
-Supported exports:
+## La solution : Sentinel
 
-- `module.exports = regle`
-- `module.exports = [regle1, regle2]`
-- `module.exports.regle = regle`
-- `module.exports.regles = [regle1, regle2]`
-- `export default regle`
-- `export default [regle1, regle2]`
+Sentinel est une extension VS Code qui assiste le développeur à chaque étape :
 
-## Development
+| Fonctionnalité | Description |
+|----------------|-------------|
+| Détection en temps réel | Analyse à la frappe, sans dépendance externe |
+| Explication pédagogique | Décrit la faille, son impact et un scénario d'attaque |
+| Correction contextuelle | Propose un patch adapté au framework utilisé |
+| Tableau de bord | Visualise les vulnérabilités, leur sévérité et leur statut |
+| Correction en 1 clic | Applique la correction directement dans l'éditeur |
+
+---
+
+## Exemple concret
+
+### Code vulnérable (détecté par Sentinel)
+
+```typescript
+// Injection SQL : concaténation directe de l'email dans la requête
+const users = await prisma.$queryRawUnsafe(
+  `SELECT * FROM users WHERE email='${email}' AND password='${hashedPwd}'`
+);
+```
+
+**Ce que Sentinel affiche :**
+
+- Vulnérabilité : Injection SQL
+- Impact : Un attaquant peut contourner l'authentification avec `' OR '1'='1' --`
+- Scénario : Injection dans le champ email, accès admin sans mot de passe
+- Correction proposée : Utiliser `prisma.user.findFirst` avec `where`
+
+### Code corrigé (proposé par Sentinel)
+
+```typescript
+// Correction : requête paramétrée via l'API Prisma
+const user = await prisma.user.findFirst({
+  where: {
+    email: email,
+    password: hashedPwd
+  }
+});
+
+if (!user) {
+  return res.status(401).json({ error: 'Email ou mot de passe incorrect' });
+}
+```
+
+---
+
+## Vulnérabilités détectées (13 types)
+
+| # | Vulnérabilité | Exemple |
+|---|---------------|---------|
+| 1 | Injection SQL | `$queryRawUnsafe` avec concaténation |
+| 2 | XSS stocké | `Review.create({ content })` sans sanitisation |
+| 3 | Path Traversal | `path.join(baseDir, userInput)` |
+| 4 | Command Injection | `exec("convert " + format)` |
+| 5 | SSRF | `axios.get(userUrl)` |
+| 6 | Prototype Pollution | `Object.assign(target, req.body)` |
+| 7 | NoSQL Injection | `Model.find(req.body)` |
+| 8 | Prisma Raw Unsafe | `$queryRawUnsafe` |
+| 9 | Crypto faible | MD5, SHA1, `Math.random()` |
+| 10 | Secrets hardcodés | `const JWT_SECRET = "..."` |
+| 11 | Prompt Injection IA | `content: message` dans OpenAI |
+| 12 | Open Redirect | `res.redirect(req.query.url)` |
+| 13 | Validation manquante | `total` venant du frontend |
+
+---
+
+## Technologies
+
+| Technologie | Rôle |
+|-------------|------|
+| TypeScript | Langage principal |
+| VS Code Extension API | Intégration à l'éditeur |
+| Babel | Analyse syntaxique (AST) |
+| Semgrep | Règles de sécurité avancées |
+| HTML / CSS / Webview | Dashboard interactif |
+
+---
+
+## Installation
 
 ```bash
+# 1. Cloner le dépôt
+git clone https://github.com/credo8/sentinel.git
+cd sentinel
+
+# 2. Installer les dépendances
 npm install
-npm run lint
-npm run compile-tests
+
+# 3. Compiler l'extension
 npm run compile
-npm run test:e2e:retry
 ```
 
-To run the extension in development, use VS Code launch config: `Run Extension`.
+### Utilisation dans VS Code
 
-### Stable E2E Runtime
+1. Ouvrez le projet `sentinel` dans VS Code
+2. Appuyez sur F5 pour lancer l'Extension Development Host
+3. Ouvrez un projet JavaScript ou TypeScript
+4. Sentinel analyse automatiquement votre code
 
-If `vscode-test` is flaky due to host runtime issues, use:
+---
 
-```bash
-npm run test:e2e:retry
-```
+## Prérequis
 
-This command runs pretest once, then retries `vscode-test` on transient VS Code runtime errors.
+- Node.js 18 ou supérieur
+- VS Code 1.85 ou supérieur
+- Git
 
-## Known Limits
+---
 
-- External rules currently require JS modules (TypeScript rules must be precompiled).
-- Semgrep output quality depends on installed Semgrep version and ruleset availability.
+## Auteurs
+
+- **DOSSEH Crédel** — [GitHub](https://github.com/credo8)
+
+Projet réalisé dans le cadre du stage au Port Autonome de Cotonou (PAC), Département des Systèmes d'Information (DSI).
+
+---
+
+## Licence
+
+MIT — voir le fichier [LICENSE](LICENSE) pour plus de détails.
+
+---
+
+## Remerciements
+
+Merci à mes encadrants et à l'équipe du PAC pour leur soutien et leurs conseils tout au long de ce projet.
