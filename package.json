@@ -1,0 +1,496 @@
+{
+  "name": "sentinel",
+  "displayName": "Sentinel - Analyseur de Sécurité",
+  "description": "Extension VSCode pour la détection et correction temps réel des vulnérabilités de sécurité dans le code",
+  "version": "0.1.0",
+  "publisher": "dosseh-togbedji",
+  "author": "DOSSEH Crédel & TOGBEDJI Jude",
+  "engines": {
+    "vscode": "^1.109.0"
+  },
+  "categories": [
+    "Linters",
+    "Security",
+    "Programming Languages",
+    "Other"
+  ],
+  "keywords": [
+    "security",
+    "vulnerability",
+    "owasp",
+    "sast",
+    "code analysis",
+    "javascript",
+    "typescript"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/dosseh-togbedji/sentinel-vscode"
+  },
+  "bugs": {
+    "url": "https://github.com/dosseh-togbedji/sentinel-vscode/issues"
+  },
+  "homepage": "https://github.com/dosseh-togbedji/sentinel-vscode#readme",
+  "activationEvents": [
+    "onLanguage:javascript",
+    "onLanguage:typescript",
+    "onLanguage:javascriptreact",
+    "onLanguage:typescriptreact",
+    "onCommand:sentinel.afficherPanneauSecurite",
+    "onCommand:sentinel.analyserProjet",
+    "onCommand:sentinel.analyserFichierActifAvecSemgrep",
+    "onCommand:sentinel.diagnosticPipelineFichierActif"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "sentinel.afficherPanneauSecurite",
+        "title": "Sentinel: Afficher le panneau de sécurité"
+      },
+      {
+        "command": "sentinel.analyserProjet",
+        "title": "Sentinel: Analyser le projet complet"
+      },
+      {
+        "command": "sentinel.activerAnalyseAuto",
+        "title": "Sentinel: Activer l'analyse automatique"
+      },
+      {
+        "command": "sentinel.desactiverAnalyseAuto",
+        "title": "Sentinel: Désactiver l'analyse automatique"
+      },
+      {
+        "command": "sentinel.appliquerToutesCorrections",
+        "title": "Sentinel: Appliquer toutes les corrections du fichier"
+      },
+      {
+        "command": "sentinel.desactiverRegle",
+        "title": "Sentinel: Désactiver une règle"
+      },
+      {
+        "command": "sentinel.analyserFichierActif",
+        "title": "Sentinel: Analyser le fichier actif"
+      },
+      {
+        "command": "sentinel.analyserFichierActifAvecSemgrep",
+        "title": "Sentinel: Analyser le fichier actif (avec Semgrep)"
+      },
+      {
+        "command": "sentinel.exporterRapport",
+        "title": "Sentinel: Exporter le rapport"
+      },
+      {
+        "command": "sentinel.reinitialiserDiagnostics",
+        "title": "Sentinel: Réinitialiser les diagnostics"
+      },
+      {
+        "command": "sentinel.diagnosticPipelineFichierActif",
+        "title": "Sentinel: Diagnostic pipeline du fichier actif"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "sentinel-activitybar",
+          "title": "Sentinel",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "sentinel-activitybar": [
+        {
+          "type": "webview",
+          "id": "sentinel.panneauSecurite",
+          "name": "Tableau de Bord"
+        }
+      ]
+    },
+    "menus": {
+      "editor/context": [
+        {
+          "command": "sentinel.afficherPanneauSecurite",
+          "group": "sentinel",
+          "when": "editorLangId == javascript || editorLangId == typescript"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "sentinel.analyserProjet",
+          "group": "sentinel",
+          "when": "view == sentinel.panneauSecurite"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Sentinel",
+      "properties": {
+        "sentinel.activationAutomatique": {
+          "type": "boolean",
+          "default": true,
+          "description": "Activer l'analyse automatique pendant la frappe"
+        },
+        "sentinel.delaiAnalyse": {
+          "type": "number",
+          "default": 500,
+          "minimum": 100,
+          "maximum": 5000,
+          "description": "Delai en millisecondes avant analyse apres frappe"
+        },
+        "sentinel.reglesActives": {
+          "type": "array",
+          "default": [
+            "injection-sql",
+            "xss",
+            "secrets-hardcodes",
+            "path-traversal",
+            "command-injection",
+            "ssrf",
+            "prototype-pollution",
+            "crypto-faible",
+            "prompt-injection-ia",
+            "prisma-raw-unsafe",
+            "mongo-nosql-injection",
+            "next-open-redirect",
+            "nest-validation-manquante"
+          ],
+          "description": "Liste des regles de securite activees",
+          "items": {
+            "type": "string"
+          }
+        },
+        "sentinel.configurationRegles": {
+          "type": "string",
+          "default": "[]",
+          "description": "Configuration interne serialisee des regles Sentinel."
+        },
+        "sentinel.severiteMinimale": {
+          "type": "string",
+          "default": "MOYENNE",
+          "enum": [
+            "CRITIQUE",
+            "HAUTE",
+            "MOYENNE",
+            "BASSE"
+          ],
+          "description": "Severite minimale pour afficher les vulnerabilites"
+        },
+        "sentinel.activerCorrectionAuto": {
+          "type": "boolean",
+          "default": true,
+          "description": "Activer les suggestions de correction automatique"
+        },
+        "sentinel.ignorerFichiers": {
+          "type": "array",
+          "default": [
+            "**/node_modules/**",
+            "**/.git/**",
+            "**/dist/**",
+            "**/build/**"
+          ],
+          "description": "Modeles globaux pour ignorer des fichiers",
+          "items": {
+            "type": "string"
+          }
+        },
+        "sentinel.dossierReglesExternes": {
+          "type": "string",
+          "default": "",
+          "description": "Chemin vers un dossier de regles externes JS/CJS/MJS"
+        },
+        "sentinel.semgrep.activer": {
+          "type": "boolean",
+          "default": false,
+          "description": "Activer l'integration Semgrep (desactive par defaut)."
+        },
+        "sentinel.semgrep.enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Activer l'analyse Semgrep en complement des regles internes."
+        },
+        "sentinel.semgrep.executionMode": {
+          "type": "string",
+          "default": "manual",
+          "enum": [
+            "manual",
+            "auto"
+          ],
+          "description": "Mode d'execution Semgrep: manual = lance uniquement via analyses manuelles/commande, auto = lance aussi pendant analyse automatique."
+        },
+        "sentinel.semgrep.runOnManualAnalysis": {
+          "type": "boolean",
+          "default": true,
+          "description": "En mode manual, executer Semgrep lors des analyses manuelles (fichier/projet)."
+        },
+        "sentinel.semgrep.autoInstall": {
+          "type": "boolean",
+          "default": true,
+          "description": "Installer Semgrep automatiquement si absent."
+        },
+        "sentinel.semgrep.updateRules": {
+          "type": "boolean",
+          "default": true,
+          "description": "Tenter de mettre a jour les regles Semgrep au demarrage."
+        },
+        "sentinel.semgrep.customRulesPath": {
+          "type": "string",
+          "default": "",
+          "description": "Chemin vers un ruleset Semgrep personnalise."
+        },
+        "sentinel.semgrep.severityFilter": {
+          "type": "array",
+          "default": [
+            "CRITIQUE",
+            "HAUTE",
+            "MOYENNE"
+          ],
+          "items": {
+            "type": "string",
+            "enum": [
+              "CRITIQUE",
+              "HAUTE",
+              "MOYENNE",
+              "BASSE"
+            ]
+          },
+          "description": "Filtre de severite applique aux resultats Semgrep."
+        },
+        "sentinel.semgrep.timeout": {
+          "type": "number",
+          "default": 30,
+          "minimum": 5,
+          "maximum": 300,
+          "description": "Timeout Semgrep en secondes."
+        },
+        "sentinel.semgrep.maxMemory": {
+          "type": "number",
+          "default": 4096,
+          "minimum": 512,
+          "maximum": 16384,
+          "description": "Memoire max Semgrep en MB."
+        },
+        "sentinel.semgrep.additionalArgs": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "description": "Arguments additionnels passes a Semgrep."
+        },
+        "sentinel.panneau.theme": {
+          "type": "string",
+          "default": "auto",
+          "enum": [
+            "sombre",
+            "clair",
+            "auto"
+          ],
+          "description": "Theme du panneau de securite."
+        },
+        "sentinel.panneau.afficherGraphiques": {
+          "type": "boolean",
+          "default": true,
+          "description": "Afficher les graphiques dans le panneau."
+        },
+        "sentinel.panneau.afficherStatistiques": {
+          "type": "boolean",
+          "default": true,
+          "description": "Afficher les statistiques detaillees."
+        },
+        "sentinel.panneau.afficherHistorique": {
+          "type": "boolean",
+          "default": false,
+          "description": "Afficher l'historique des actions dans le panneau."
+        },
+        "sentinel.panneau.rafraichissementAuto": {
+          "type": "boolean",
+          "default": true,
+          "description": "Activer le rafraichissement automatique du panneau."
+        },
+        "sentinel.panneau.intervalleRafraichissement": {
+          "type": "number",
+          "default": 30,
+          "minimum": 5,
+          "maximum": 600,
+          "description": "Intervalle de rafraichissement (secondes)."
+        },
+        "sentinel.hover.format": {
+          "type": "string",
+          "default": "riche",
+          "enum": [
+            "riche",
+            "simple",
+            "compact"
+          ],
+          "description": "Format d'affichage des hover Sentinel."
+        },
+        "sentinel.hover.afficherImpact": {
+          "type": "boolean",
+          "default": true
+        },
+        "sentinel.hover.afficherScenario": {
+          "type": "boolean",
+          "default": true
+        },
+        "sentinel.hover.afficherCorrection": {
+          "type": "boolean",
+          "default": true
+        },
+        "sentinel.hover.afficherRessources": {
+          "type": "boolean",
+          "default": true
+        },
+        "sentinel.hover.maxHauteur": {
+          "type": "number",
+          "default": 400
+        },
+        "sentinel.hover.maxLargeur": {
+          "type": "number",
+          "default": 600
+        },
+        "sentinel.hover.delaiApparition": {
+          "type": "number",
+          "default": 100
+        },
+        "sentinel.hover.animation": {
+          "type": "boolean",
+          "default": true
+        },
+        "sentinel.diagnostics.couleurCritique": {
+          "type": "string",
+          "default": "#ff4444"
+        },
+        "sentinel.diagnostics.couleurHaute": {
+          "type": "string",
+          "default": "#ffaa00"
+        },
+        "sentinel.diagnostics.couleurMoyenne": {
+          "type": "string",
+          "default": "#44aaff"
+        },
+        "sentinel.diagnostics.couleurBasse": {
+          "type": "string",
+          "default": "#888888"
+        },
+        "sentinel.diagnostics.iconeCritique": {
+          "type": "string",
+          "default": "$(error)"
+        },
+        "sentinel.diagnostics.iconeHaute": {
+          "type": "string",
+          "default": "$(warning)"
+        },
+        "sentinel.diagnostics.iconeMoyenne": {
+          "type": "string",
+          "default": "$(info)"
+        },
+        "sentinel.diagnostics.iconeBasse": {
+          "type": "string",
+          "default": "$(eye)"
+        },
+        "sentinel.diagnostics.afficherLignes": {
+          "type": "boolean",
+          "default": true
+        },
+        "sentinel.diagnostics.afficherBordure": {
+          "type": "boolean",
+          "default": true
+        },
+        "sentinel.diagnostics.taillePolice": {
+          "type": "number",
+          "default": 12
+        },
+        "sentinel.diagnostics.animationNouveau": {
+          "type": "boolean",
+          "default": true
+        },
+        "sentinel.diagnostics.delaiAnimation": {
+          "type": "number",
+          "default": 1000
+        },
+        "sentinel.corrections.correctionsAutomatiques": {
+          "type": "boolean",
+          "default": true
+        },
+        "sentinel.corrections.confirmationCorrection": {
+          "type": "boolean",
+          "default": true
+        },
+        "sentinel.corrections.appliquerTousCorrections": {
+          "type": "boolean",
+          "default": false
+        },
+        "sentinel.corrections.ignorerAvecCommentaire": {
+          "type": "boolean",
+          "default": true
+        },
+        "sentinel.corrections.formatCommentaire": {
+          "type": "string",
+          "default": "// sentinel-ignore: {id} - {raison} ({date})"
+        },
+        "sentinel.corrections.backupAvantCorrection": {
+          "type": "boolean",
+          "default": true
+        },
+        "sentinel.corrections.assistanceEnv": {
+          "type": "boolean",
+          "default": true,
+          "description": "Proposer la creation/mise a jour du fichier .env apres une correction de secret vers process.env."
+        },
+        "sentinel.corrections.ajouterEnvGitignore": {
+          "type": "boolean",
+          "default": true,
+          "description": "Ajouter .env dans .gitignore lors de l'assistance .env Sentinel."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run package",
+    "compile": "webpack --mode development",
+    "watch": "webpack --mode development --watch",
+    "package": "webpack --mode production --devtool hidden-source-map",
+    "compile-tests": "tsc -p . --outDir out",
+    "watch-tests": "tsc -p . -w --outDir out",
+    "pretest": "npm run compile-tests && npm run compile && npm run lint",
+    "lint": "eslint src --ext .ts",
+    "test": "vscode-test",
+    "test:e2e:retry": "node scripts/vscode-test-retry.mjs",
+    "ci:verify": "npm run -s lint && npm run -s compile-tests && npm run -s compile",
+    "build": "npm run package",
+    "dev": "npm run watch"
+  },
+  "devDependencies": {
+    "@types/babel__code-frame": "^7.27.0",
+    "@types/babel__generator": "^7.27.0",
+    "@types/babel__template": "^7.4.4",
+    "@types/babel__traverse": "^7.28.0",
+    "@types/bcrypt": "^6.0.0",
+    "@types/cors": "^2.8.19",
+    "@types/express": "^5.0.6",
+    "@types/jsonwebtoken": "^9.0.10",
+    "@types/mocha": "^10.0.10",
+    "@types/node": "^22.19.19",
+    "@types/vscode": "^1.109.0",
+    "@typescript-eslint/eslint-plugin": "^8.55.0",
+    "@typescript-eslint/parser": "^8.55.0",
+    "@vscode/test-cli": "^0.0.11",
+    "@vscode/test-electron": "^2.5.2",
+    "eslint": "^9.39.2",
+    "ts-loader": "^9.5.4",
+    "typescript": "^5.9.3",
+    "webpack": "^5.104.1",
+    "webpack-cli": "^6.0.1"
+  },
+  "dependencies": {
+    "@babel/parser": "^7.29.0",
+    "@babel/traverse": "^7.29.0",
+    "@babel/types": "^7.29.0",
+    "@types/minimatch": "^5.1.2",
+    "lodash.debounce": "^4.0.8",
+    "minimatch": "^10.2.1"
+  },
+  "icon": "media/icon.png"
+}

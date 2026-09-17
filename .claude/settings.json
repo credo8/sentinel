@@ -1,0 +1,18 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(node -e ' *)",
+      "Bash(node -e \"const p=require\\('./package.json'\\); console.log\\(JSON.stringify\\(p.scripts, null, 2\\)\\)\")",
+      "Bash(node test_path.js)",
+      "Bash(node -e \"const p=require\\('./package.json'\\); console.log\\(Object.keys\\(p.dependencies || {}\\).sort\\(\\).join\\('\\\\n'\\)\\)\")",
+      "Bash(node -e \"try{require\\('express-rate-limit'\\);console.log\\('OK'\\)}catch\\(e\\){console.log\\('MISSING: '+e.message\\)}\")",
+      "Bash(node -e \"try{require\\('openai'\\);console.log\\('openai OK'\\)}catch\\(e\\){console.log\\('MISSING openai: '+e.message\\)}\")",
+      "Bash(npm install *)",
+      "Bash(node -e \"try{require\\('express-rate-limit'\\);console.log\\('OK v'+require\\('express-rate-limit/package.json'\\).version\\)}catch\\(e\\){console.log\\('KO: '+e.message\\)}\")",
+      "Bash(node -e \"try{require\\('express-rate-limit'\\);console.log\\('OK'\\)}catch\\(e\\){console.log\\('KO: '+e.message\\)}\")",
+      "Bash(Get-Content \"f:\\\\Credel\\\\Projet\\\\sentinel\\\\ecommerce\\\\backend\\\\src\\\\routes\\\\ai.ts\")",
+      "Bash(Select-Object -Last 80)",
+      "PowerShell(cd \"f:\\\\Credel\\\\Projet\\\\sentinel\"; if \\(Test-Path \"dist\\\\extension.js\"\\) { $size = \\(Get-Item \"dist\\\\extension.js\"\\).Length; $date = \\(Get-Item \"dist\\\\extension.js\"\\).LastWriteTime; Write-Output \"dist/extension.js existe : $size octets, modifié $date\" } else { Write-Output \"dist/extension.js MANQUANT\" })"
+    ]
+  }
+}
