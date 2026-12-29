@@ -43,6 +43,9 @@
     "onCommand:sentinel.diagnosticPipelineFichierActif"
   ],
   "main": "./dist/extension.js",
+  "bin": {
+    "sentinel": "./dist/cli.js"
+  },
   "contributes": {
     "commands": [
       {

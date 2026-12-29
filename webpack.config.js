@@ -3,6 +3,7 @@
 'use strict';
 
 const path = require('path');
+const webpack = require('webpack');
 
 //@ts-check
 /** @typedef {import('webpack').Configuration} WebpackConfig **/
@@ -12,10 +13,11 @@ const extensionConfig = {
   target: 'node',
   mode: 'none',
 
-  entry: './src/extension.ts',
+  // cli : la même analyse, sans VS Code
+  entry: { extension: './src/extension.ts', cli: './src/cli.ts' },
   output: {
     path: path.resolve(__dirname, 'dist'),
-    filename: 'extension.js',
+    filename: '[name].js',
     libraryTarget: 'commonjs2'
   },
   externals: {
@@ -48,6 +50,7 @@ const extensionConfig = {
       }
     ]
   },
+  plugins: [new webpack.BannerPlugin({ banner: '#!/usr/bin/env node', raw: true, test: /^cli\.js$/ })],
   devtool: 'nosources-source-map',
   infrastructureLogging: {
     level: "log",

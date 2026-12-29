@@ -1096,6 +1096,8 @@ pour contourner des mécanismes d'authentification ou de chiffrement.`;
         const patternEmbedde = /\b(JWT_SECRET|API_KEY|OPENAI_KEY|SECRET_KEY|ACCESS_KEY|AUTH_TOKEN|PRIVATE_KEY|CLIENT_SECRET|PASSWORD|PASSWD)\s*[=:]\s*['"`]?([^\s'"`\\,;]{8,})['"`]?/i;
         const match = patternEmbedde.exec(contenu);
         if (!match) { return null; }
+        // « password: motHache » ou process.env.X cité dans une chaîne de code : un nom, pas une valeur
+        if (/^(process\.env\b.*|[a-z]+([A-Z][a-z]+)+\W?)$/.test(match[2])) { return null; }
 
         const nomSecret = match[1].toUpperCase();
         const valeurSecret = match[2];

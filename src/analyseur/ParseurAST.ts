@@ -150,19 +150,15 @@ export class ParseurAST {
                     
                     const position = self.obtenirPositionNoeud(chemin.node);
                     
-                    let portee: Map<string, t.Node>;
-                    try {
-                        portee = self.construirePorteeDepuisChemin(chemin);
-                    } catch {
-                        portee = new Map<string, t.Node>();
-                    }
+                    let portee: Map<string, t.Node> | undefined;
 
                     noeuds.push({
                         noeud: chemin.node,
                         chemin: chemin,
                         parent: chemin.parent,
                         parents: parents,
-                        portee,
+                        // Coûteuse et rarement lue : construite à la première demande
+                        get portee(): Map<string, t.Node> { return portee ??= self.construirePorteeDepuisChemin(chemin); },
                         position: position
                     });
                 }

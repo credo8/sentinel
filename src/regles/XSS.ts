@@ -113,7 +113,6 @@ export class RegleXSS implements RegleSecurite {
         /<script[^>]*>/i,
         /javascript:/i,
         /on\w+\s*=/i,  // onclick=, onload=, etc.
-        /data:/i,
         /vbscript:/i,
         /expression\s*\(/i
     ];
