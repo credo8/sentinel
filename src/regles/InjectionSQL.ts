@@ -22,7 +22,7 @@ export class RegleInjectionSQL implements RegleSecurite {
     // Identifiants
     id = 'injection-sql';
     nom = 'Injection SQL';
-    description = 'Detecte les injections SQL dans les requetes de base de donnees';
+    description = 'Détecte les injections SQL dans les requêtes de base de données';
     
     // Classification
     categorie = 'Injection';
@@ -199,7 +199,7 @@ export class RegleInjectionSQL implements RegleSecurite {
                     'template_literal',
                     contexteNoeud,
                     contexteAnalyse,
-                    'Utilisation de template literal avec expressions dans une requete SQL'
+                    'Donnée utilisateur insérée dans une requête SQL par un template literal'
                 );
             }
         }
@@ -212,7 +212,7 @@ export class RegleInjectionSQL implements RegleSecurite {
                     'concatenation',
                     contexteNoeud,
                     contexteAnalyse,
-                    'Concatenation de chaines avec entree utilisateur dans une requete SQL'
+                    'Donnée utilisateur concaténée dans une requête SQL'
                 );
             }
         }
@@ -238,7 +238,7 @@ export class RegleInjectionSQL implements RegleSecurite {
                 'identifier_taint',
                 contexteNoeud,
                 contexteAnalyse,
-                `Variable "${premierArgument.name}" potentiellement non securisee utilisee dans une requete SQL`
+                `Variable "${premierArgument.name}" construite avec une donnée utilisateur, puis utilisée comme requête SQL`
             );
         }
 
@@ -273,7 +273,7 @@ export class RegleInjectionSQL implements RegleSecurite {
                     'template_expression',
                     contexteNoeud,
                     contexteAnalyse,
-                    'Expression non securisee dans un template literal de requete SQL'
+                    'Donnée utilisateur insérée dans une requête SQL par un template literal'
                 );
             }
         }
@@ -307,7 +307,7 @@ export class RegleInjectionSQL implements RegleSecurite {
                 'string_concatenation',
                 contexteNoeud,
                 contexteAnalyse,
-                'Concatenation de chaine avec entree utilisateur dans un contexte SQL'
+                'Donnée utilisateur concaténée dans une requête SQL'
             );
         }
 
@@ -820,7 +820,7 @@ export class RegleInjectionSQL implements RegleSecurite {
         }
         if (stack === 'prisma' && typeDetection === 'raw_unsafe_method') {
             return {
-                description: 'Remplacer Prisma raw unsafe par API Prisma parametree.',
+                description: 'Remplacer Prisma raw unsafe par l’API Prisma paramétrée.',
                 code: [
                     'const user = await prisma.user.findUnique({',
                     '  where: { id: userId }',
@@ -832,7 +832,7 @@ export class RegleInjectionSQL implements RegleSecurite {
 
         if (stack === 'sequelize') {
             return {
-                description: 'Utiliser Sequelize avec where/replacements et sans concatenation.',
+                description: 'Utiliser Sequelize avec where/replacements et sans concaténation.',
                 code: [
                     'const user = await User.findOne({',
                     '  where: { id: userId }',
@@ -844,7 +844,7 @@ export class RegleInjectionSQL implements RegleSecurite {
 
         if (stack === 'typeorm') {
             return {
-                description: 'Utiliser QueryBuilder/Repository TypeORM avec parametres nommes.',
+                description: 'Utiliser QueryBuilder/Repository TypeORM avec paramètres nommés.',
                 code: [
                     'const user = await dataSource',
                     '  .getRepository(User)',

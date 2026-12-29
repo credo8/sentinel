@@ -61,15 +61,15 @@
         $('titre').textContent = enAttente ? 'Première analyse en cours…' : listes.actives.length === 0 ? 'Aucun problème à traiter'
             : urgentes > 0 ? `${pluriel(urgentes, 'problème')} à corriger avant de livrer`
             : `${pluriel(listes.actives.length, 'problème')} à examiner`;
-        $('resume').textContent = `${pluriel(statistiques.totalCorrigees, 'correction')} pendant cette session`;
+        $('resume').textContent = statistiques.totalCorrigees ? `${pluriel(statistiques.totalCorrigees, 'correction')} pendant cette session` : '';
         $('corriger-tout').disabled = !listes.actives.some((v) => v.correction);
 
         $('severites').innerHTML = ORDRE.map((s) => `
-            <button data-severite="${s}" aria-pressed="${severite === s}" title="Filtrer : ${PLURIELS[s]}">
-                <span class="point ${s.toLowerCase()}"></span><b>${statistiques.distribution[s]}</b> ${PLURIELS[s]}
+            <button class="${s.toLowerCase()} ${statistiques.distribution[s] ? '' : 'zero'}" data-severite="${s}" aria-pressed="${severite === s}" title="Filtrer : ${PLURIELS[s]}">
+                <b>${statistiques.distribution[s]}</b><span>${PLURIELS[s]}</span>
             </button>`).join('');
-        $('onglets').innerHTML = Object.entries(VUES).map(([cle, libelle]) => `
-            <button data-vue="${cle}" aria-pressed="${vue === cle}">${libelle} (${listes[cle].length})</button>`).join('');
+        $('vue').innerHTML = Object.entries(VUES).map(([cle, libelle]) => `
+            <option value="${cle}" ${vue === cle ? 'selected' : ''}>${libelle} (${listes[cle].length})</option>`).join('');
 
         dessinerListe(listes[vue]);
 
@@ -121,16 +121,18 @@
             ['Risque', v.impactSecurite], ['Exemple d’attaque', v.scenarioAttaque], ['Correction', v.correction?.description]
         ].filter(([, texte]) => texte).map(([titre, texte]) => `<p><strong>${titre} :</strong> ${echapper(texte)}</p>`).join('');
 
-        return `<li class="probleme">
-            <button class="aller" data-action="aller" ${id} title="Ouvrir dans l’éditeur">
-                <span class="point ${v.severite.toLowerCase()}" role="img" aria-label="${LIBELLES[v.severite]}"></span>
-                <span class="texte"><span class="nom">${echapper(v.nom)}</span><span class="message">${echapper(v.message)}</span></span>
-                <span class="ligne">${LIBELLES[v.severite]} · ligne ${v.ligne}</span>
-            </button>
-            ${explication ? `<details data-hash="${echapper(v.hashDetection)}" ${deplies.has(v.hashDetection) ? 'open' : ''}>
-                <summary>Comprendre</summary><div class="explication">${explication}</div></details>` : ''}
-            ${actions ? `<div class="suite">${actions}</div>` : ''}
-        </li>`;
+        return `<li class="probleme"><details data-hash="${echapper(v.hashDetection)}" ${deplies.has(v.hashDetection) ? 'open' : ''}>
+            <summary>
+                <span class="point ${v.severite.toLowerCase()}" role="img" aria-label="${LIBELLES[v.severite]}" title="${LIBELLES[v.severite]}"></span>
+                <span class="nom">${echapper(v.nom)}</span>
+                <button class="lien ligne" data-action="aller" ${id} title="Ouvrir dans l’éditeur">ligne ${v.ligne}</button>
+            </summary>
+            <div class="corps">
+                <p>${echapper(v.message)}</p>
+                ${actions ? `<div class="suite">${actions}</div>` : ''}
+                <div class="explication">${explication}</div>
+            </div>
+        </details></li>`;
     }
 
     function evenement({ date, action, details = {} }) {
@@ -178,18 +180,20 @@
     document.addEventListener('click', (e) => {
         const bouton = e.target.closest('button');
         if (!bouton) { return; }
-        const { action, vue: onglet, severite: s } = bouton.dataset;
+        e.preventDefault(); // un bouton placé dans un <summary> ne doit pas le replier
+        const { action, severite: s } = bouton.dataset;
         if (action) {
             actions[action](bouton.dataset);
-        } else if (donnees && (onglet || s)) {
-            if (onglet) { vue = onglet; } else { severite = severite === s ? 'all' : s; }
+        } else if (donnees && s) {
+            severite = severite === s ? 'all' : s;
             filtrer();
-            document.querySelector(onglet ? `[data-vue="${onglet}"]` : `[data-severite="${s}"]`)?.focus();
+            document.querySelector(`[data-severite="${s}"]`)?.focus();
         }
     });
     document.addEventListener('toggle', ({ target }) => {
         if (target.dataset?.hash) { deplies[target.open ? 'add' : 'delete'](target.dataset.hash); }
     }, true);
+    $('vue').addEventListener('change', ({ target }) => { vue = target.value; filtrer(); });
     $('recherche').addEventListener('input', () => { if (donnees) { filtrer(); } });
 
     vscode.postMessage({ type: 'request-data' });

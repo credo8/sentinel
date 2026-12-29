@@ -497,93 +497,22 @@ export class PanneauSecurite implements vscode.WebviewViewProvider {
         immediates: string[];
         aTerme: string[];
     } {
-        const immediates: string[] = [];
-        const aTerme: string[] = [];
-
-        const score = this.calculerScoreGlobal(vulnerabilites);
-        const critiques = vulnerabilites.filter(v => v.severite === 'CRITIQUE');
-        const hautes   = vulnerabilites.filter(v => v.severite === 'HAUTE');
-        const moyennes = vulnerabilites.filter(v => v.severite === 'MOYENNE');
-        const avecCorrection = vulnerabilites.filter(v => v.correction);
-        const categories = new Set(vulnerabilites.map(v => v.categorie.toLowerCase()));
-
-        // --- Immédiates : bilan par score ---
-        if (score === 100) {
-            immediates.push('Aucune vulnerabilite detectee — code securise, beau travail.');
-        } else if (score >= 80) {
-            immediates.push(`Score excellent (${score}/100) — ${vulnerabilites.length} point(s) mineur(s) a peaufiner avant la mise en production.`);
-        } else if (score >= 60) {
-            immediates.push(`Score satisfaisant (${score}/100) — corriger les ${hautes.length + critiques.length} vulnerabilite(s) haute(s)/critique(s) pour atteindre 80+.`);
-        } else if (score >= 40) {
-            immediates.push(`Score insuffisant (${score}/100) — action requise sur ${critiques.length + hautes.length} vulnerabilite(s) critique(s)/haute(s) avant tout deploiement.`);
-        } else {
-            immediates.push(`Score critique (${score}/100) — ce code presente un risque eleve. Ne pas deployer avant correction complete.`);
-        }
-
-        // Critiques : detailler les categories
-        if (critiques.length > 0) {
-            const cats = [...new Set(critiques.map(v => v.categorie))].join(', ');
-            immediates.push(`${critiques.length} vulnerabilite(s) CRITIQUE(S) detectee(s) — categorie(s) : ${cats}.`);
-        }
-
-        // Hautes
-        if (hautes.length > 0) {
-            immediates.push(`${hautes.length} vulnerabilite(s) haute(s) a traiter.`);
-        }
-
-        // Corrections auto disponibles
-        if (avecCorrection.length > 0) {
-            immediates.push(`${avecCorrection.length} correction(s) disponible(s) — cliquer sur "Corriger" dans la liste pour les appliquer.`);
-        }
-
-        // Moyennes : sprint
-        if (moyennes.length >= 3) {
-            immediates.push(`${moyennes.length} vulnerabilites moyennes — prevoir un sprint securite dans les 30 jours.`);
-        }
-
-        // --- A terme : recommandations par categorie ---
-        if (categories.has('injection sql') || categories.has('sql injection')) {
-            aTerme.push('Adopter un ORM parametre (Prisma, TypeORM, Sequelize) pour eliminer definitivement les injections SQL.');
-        }
-        if (categories.has('xss') || categories.has('cross-site scripting')) {
-            aTerme.push('Mettre en place une politique CSP (Content Security Policy) et utiliser textContent au lieu de innerHTML.');
-        }
-        if (categories.has('secrets') || categories.has('hardcoded secrets') || categories.has('secrets hardcodes')) {
-            aTerme.push('Migrer les secrets vers un gestionnaire dedie (HashiCorp Vault, AWS SSM, fichier .env non versionne).');
-        }
-        if (categories.has('crypto') || categories.has('weak cryptography') || categories.has('cryptographie faible')) {
-            aTerme.push('Remplacer les algorithmes faibles par bcrypt/Argon2 (mots de passe) et AES-256-GCM (chiffrement).');
-        }
-        if (categories.has('path traversal')) {
-            aTerme.push('Valider et normaliser tous les chemins avec path.basename() et une whitelist de repertoires autorises.');
-        }
-        if (categories.has('command injection')) {
-            aTerme.push('Remplacer exec/execSync par child_process.spawn avec tableau d arguments pour eviter l injection de commandes.');
-        }
-        if (categories.has('ssrf')) {
-            aTerme.push('Implementer une whitelist d URLs et filtrer les adresses internes (169.254.x.x, 10.x.x.x, 127.x.x.x).');
-        }
-        if (categories.has('prototype pollution')) {
-            aTerme.push('Utiliser Object.create(null) ou valider les cles avant toute fusion d objets pour eviter la pollution de prototype.');
-        }
-        if (categories.has('input validation') || categories.has('nestjs')) {
-            aTerme.push('Activer ValidationPipe globalement dans NestJS et utiliser des DTO typees avec class-validator.');
-        }
-
-        // CI/CD SAST si score bas
-        if (score < 60) {
-            aTerme.push('Integrer une analyse SAST dans la CI/CD (GitHub Actions, GitLab CI) pour bloquer les vulns avant chaque merge.');
-        }
-
-        // Conseils generaux selon score
-        if (vulnerabilites.length === 0) {
-            aTerme.push('Maintenir les dependances a jour avec npm audit et Dependabot.');
-            aTerme.push('Envisager des tests de penetration reguliers pour aller au-dela de l analyse statique.');
-        } else if (score >= 80) {
-            aTerme.push('Maintenir ce niveau : revues de code axees securite et npm audit hebdomadaire.');
-        } else {
-            aTerme.push('Former l equipe aux bonnes pratiques OWASP Top 10 — de nombreuses vulnerabilites detectees sont evitables a la conception.');
-        }
+        const categories = [...new Set(vulnerabilites.map((v) => v.categorie.toLowerCase()))];
+        const critiques = [...new Set(vulnerabilites.filter((v) => v.severite === 'CRITIQUE').map((v) => v.nom))];
+        const conseils: Array<[RegExp, string]> = [
+            [/sql/, 'Utiliser partout des requêtes paramétrées ou un ORM, jamais de SQL construit par concaténation.'],
+            [/xss|cross-site/, 'Mettre en place une politique CSP et préférer textContent à innerHTML.'],
+            [/secret/, 'Déplacer les secrets dans un gestionnaire dédié ou un fichier .env non versionné, puis les renouveler.'],
+            [/crypto/, 'Utiliser Argon2 ou bcrypt pour les mots de passe, AES-256-GCM pour le chiffrement.'],
+            [/path/, 'Vérifier que tout chemin résolu reste dans le répertoire autorisé.'],
+            [/command/, 'Remplacer exec() par execFile() ou spawn() avec un tableau d’arguments.'],
+            [/ssrf/, 'Limiter les requêtes sortantes à une liste de domaines et bloquer les adresses internes.'],
+            [/prototype/, 'Filtrer les clés __proto__, constructor et prototype avant toute fusion d’objets.'],
+            [/validation|nest/, 'Activer ValidationPipe globalement dans NestJS et typer les DTO avec class-validator.']
+        ];
+        const immediates = critiques.length > 0 ? [`À corriger en premier : ${critiques.join(', ')}.`] : [];
+        const aTerme = conseils.filter(([motif]) => categories.some((c) => motif.test(c))).map(([, texte]) => texte);
+        aTerme.push('Tenir les dépendances à jour (npm audit, Dependabot).');
 
         return { immediates, aTerme };
     }
@@ -616,7 +545,7 @@ export class PanneauSecurite implements vscode.WebviewViewProvider {
     </header>
     <div class="severites" id="severites" role="group" aria-label="Filtrer par sévérité"></div>
     <div class="barre">
-        <div class="onglets" id="onglets" role="group" aria-label="État des problèmes"></div>
+        <select id="vue" aria-label="État des problèmes"></select>
         <input type="search" id="recherche" placeholder="Rechercher" aria-label="Rechercher un problème">
     </div>
     <main id="liste"></main>
