@@ -1,163 +1,64 @@
 import * as assert from 'assert';
-import { FournisseurActionsCode } from '../correction/FournisseurActionsCode';
-import { Correction, creerVulnerabilite, Vulnerabilite } from '../types/Vulnerabilite';
+import { appliquerModifications, genererModifications, OptionCorrection } from '../correction/TransformationsAST';
 
-function vulnPourRegle(idRegle: string): Vulnerabilite {
-    return creerVulnerabilite({
-        idRegle,
-        nom: idRegle,
-        categorie: 'test',
-        severite: 'HAUTE',
-        confidence: 90,
-        fichier: 'test.js',
-        ligne: 1,
-        colonne: 0,
-        message: 'test',
-        descriptionDetaillee: 'test',
-        impactSecurite: 'test',
-        scenarioAttaque: 'test',
-        contexteCode: 'test',
-        codeVulnerable: 'test'
-    });
-}
+/** [règle, code, résultat attendu ou null si la correction doit être refusée, ligne, option] */
+type Cas = [string, string, string | null, number?, OptionCorrection?];
 
-suite('Corrections Playbook Entreprise', () => {
-    const correctionBase: Correction = {
-        description: 'correction',
-        code: 'fallback',
-        type: 'remplacement'
-    };
+const cas: Cas[] = [
+    // SQL : la requête de l'utilisateur est conservée, chaque valeur devient un paramètre
+    ['injection-sql', "db.query(`DELETE FROM carts WHERE uid = ${uid} AND sku LIKE '%${sku}%'`, cb);",
+        "db.query('DELETE FROM carts WHERE uid = ? AND sku LIKE ?', [uid, `%${sku}%`], cb);"],
+    ['injection-sql', "db.query('SELECT * FROM t WHERE a = \\'' + a + '\\' AND b = ' + b);",
+        "db.query('SELECT * FROM t WHERE a = ? AND b = ?', [a, b]);"],
+    ['injection-sql', "import { Pool } from 'pg';\npool.query(`INSERT INTO t (a, b) VALUES (${a}, ${b})`);",
+        "import { Pool } from 'pg';\npool.query('INSERT INTO t (a, b) VALUES ($1, $2)', [a, b]);", 2],
+    ['injection-sql', 'db.query(`SELECT * FROM ${table} WHERE id = 1`);', null],
+    ['injection-sql', 'db.query(`SELECT * FROM t ORDER BY a, ${colonne}`);', null],
+    ['injection-sql', 'db.query(query, cb);', null],
+    ['prisma-raw-unsafe', "const r = await prisma.$queryRawUnsafe(`SELECT * FROM p WHERE name LIKE '%${search}%'`);",
+        'const r = await prisma.$queryRaw`SELECT * FROM p WHERE name LIKE ${`%${search}%`}`;'],
 
-    test('genere correction SQL contextuelle', () => {
-        const fournisseur = new FournisseurActionsCode();
-        const correction = (fournisseur as any).genererCorrectionContextuelle(
-            vulnPourRegle('injection-sql'),
-            correctionBase,
-            'db.query(query, (err, result) => {'
-        ) as Correction;
-        assert.ok(correction.code.includes("db.query('SELECT * FROM users WHERE id = ?', [userId],"));
-        fournisseur.dispose();
-    });
+    ['command-injection', 'exec(`ping -c 4 ${host}`, (e, out) => res.send(out));',
+        "require('child_process').execFile('ping', ['-c', '4', String(host)], (e, out) => res.send(out));"],
+    ['command-injection', 'exec(`cat ${f} | wc -l`);', null],
+    ['path-traversal', 'fs.readFile(`./factures/${id}.txt`, cb);',
+        "fs.readFile(`./factures/${require('path').basename(String(id || ''))}.txt`, cb);"],
+    ['ssrf', 'const g = () => fetch(u);', null],
 
-    test('genere correction XSS contextuelle', () => {
-        const fournisseur = new FournisseurActionsCode();
-        const correction = (fournisseur as any).genererCorrectionContextuelle(
-            vulnPourRegle('xss'),
-            correctionBase,
-            'element.innerHTML = userInput;'
-        ) as Correction;
-        assert.ok(correction.code.includes('textContent'));
-        fournisseur.dispose();
-    });
+    ['mongo-nosql-injection', 'const u = await User.findOne({ email: req.body.email, actif: true });',
+        'const u = await User.findOne({ email: { $eq: req.body.email }, actif: true });'],
+    ['mongo-nosql-injection', 'users.deleteMany(req.body);', null],
+    ['prototype-pollution', 'const x = Object.assign({}, req.body);', null],
+    ['prompt-injection-ia', "openai.responses.create({ model: 'm', input: userMessage });",
+        "openai.responses.create({ model: 'm', input: String(userMessage || '').trim().slice(0, 4000) });"],
+    ['nest-validation-manquante', 'app.useGlobalPipes(new ValidationPipe({ transform: true }));',
+        'app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));'],
 
-    test('genere correction Path contextuelle', () => {
-        const fournisseur = new FournisseurActionsCode();
-        const correction = (fournisseur as any).genererCorrectionContextuelle(
-            vulnPourRegle('path-traversal'),
-            correctionBase,
-            "const filePath = '/var/logs/' + logFile;"
-        ) as Correction;
-        assert.ok(correction.code.includes("require('path').join"));
-        fournisseur.dispose();
-    });
+    // XSS : le reste de la fonction n'est pas touché
+    ['xss', 'function f(c) {\n  el.innerHTML = c;\n  autre();\n}', 'function f(c) {\n  el.textContent = c;\n  autre();\n}', 2],
+    ['xss', "const v = eval(x);", null],
 
-    test('genere correction Command contextuelle', () => {
-        const fournisseur = new FournisseurActionsCode();
-        const correction = (fournisseur as any).genererCorrectionContextuelle(
-            vulnPourRegle('command-injection'),
-            correctionBase,
-            'exec(`ping -c 4 ${host}`, (error, stdout) => {'
-        ) as Correction;
-        assert.ok(correction.code.toLowerCase().includes('execfile'));
-        fournisseur.dispose();
-    });
+    // Crypto : un mot de passe ou un chiffrement ne se migre pas automatiquement
+    ['crypto-faible', "const etag = crypto.createHash('md5').update(body).digest('hex');",
+        "const etag = crypto.createHash('sha256').update(body).digest('hex');"],
+    ['crypto-faible', "function hashPassword(p) {\n  return crypto.createHash('md5').update(p).digest('hex');\n}", null, 2],
+    ['crypto-faible', "const c = crypto.createCipheriv('des-ede3-cbc', k, iv);", null],
+    ['crypto-faible', 'const n = Math.floor(Math.random() * 10);',
+        "const n = Math.floor((require('crypto').randomInt(2 ** 47) / 2 ** 47) * 10);"],
 
-    test('genere correction SSRF contextuelle', () => {
-        const fournisseur = new FournisseurActionsCode();
-        const correction = (fournisseur as any).genererCorrectionContextuelle(
-            vulnPourRegle('ssrf'),
-            correctionBase,
-            'const response = await axios.get(url);'
-        ) as Correction;
-        assert.ok(correction.code.includes('new URL'));
-        fournisseur.dispose();
-    });
+    ['secrets-hardcodes', "connect({ user: 'admin', password: 'Sup3r!2026' });",
+        "connect({ user: 'admin', password: process.env.PASSWORD });"],
+    ['secrets-hardcodes', "function f() {\n  const jwtSecret = 'abcdefghijkl1234';\n}", null, 2, 'secret-manager'],
 
-    test('genere correction Prototype contextuelle', () => {
-        const fournisseur = new FournisseurActionsCode();
-        const correction = (fournisseur as any).genererCorrectionContextuelle(
-            vulnPourRegle('prototype-pollution'),
-            correctionBase,
-            'Object.assign(config, req.body);'
-        ) as Correction;
-        assert.ok(correction.code.includes('blockedKeys'));
-        fournisseur.dispose();
-    });
+    ['regle-inconnue', 'faire(x);', null],
+    ['injection-sql', 'code { invalide', null]
+];
 
-    test('genere correction Crypto contextuelle', () => {
-        const fournisseur = new FournisseurActionsCode();
-        const correction = (fournisseur as any).genererCorrectionContextuelle(
-            vulnPourRegle('crypto-faible'),
-            correctionBase,
-            "return crypto.createHash('md5').update(password).digest('hex');"
-        ) as Correction;
-        assert.ok(correction.code.includes("createHash('sha256')"));
-        fournisseur.dispose();
-    });
-
-    test('genere correction Prompt IA contextuelle', () => {
-        const fournisseur = new FournisseurActionsCode();
-        const correction = (fournisseur as any).genererCorrectionContextuelle(
-            vulnPourRegle('prompt-injection-ia'),
-            correctionBase,
-            "openai.responses.create({ model: 'gpt-4.1-mini', input: userMessage });"
-        ) as Correction;
-        assert.ok(correction.code.includes('sanitizePrompt'));
-        fournisseur.dispose();
-    });
-
-    test('genere correction Prisma contextuelle', () => {
-        const fournisseur = new FournisseurActionsCode();
-        const correction = (fournisseur as any).genererCorrectionContextuelle(
-            vulnPourRegle('prisma-raw-unsafe'),
-            correctionBase,
-            "prisma.$queryRawUnsafe(`SELECT * FROM users WHERE name LIKE '%${search}%'`)"
-        ) as Correction;
-        assert.ok(correction.code.includes('findMany'));
-        fournisseur.dispose();
-    });
-
-    test('genere correction Mongo contextuelle', () => {
-        const fournisseur = new FournisseurActionsCode();
-        const correction = (fournisseur as any).genererCorrectionContextuelle(
-            vulnPourRegle('mongo-nosql-injection'),
-            correctionBase,
-            'users.findOne(filter);'
-        ) as Correction;
-        assert.ok(correction.code.includes('safeFilter') || correction.code.includes('findOne({'));
-        fournisseur.dispose();
-    });
-
-    test('genere correction Open Redirect contextuelle', () => {
-        const fournisseur = new FournisseurActionsCode();
-        const correction = (fournisseur as any).genererCorrectionContextuelle(
-            vulnPourRegle('next-open-redirect'),
-            correctionBase,
-            'redirect(next);'
-        ) as Correction;
-        assert.ok(correction.code.includes('safeTarget'));
-        fournisseur.dispose();
-    });
-
-    test('genere correction Nest Validation contextuelle', () => {
-        const fournisseur = new FournisseurActionsCode();
-        const correction = (fournisseur as any).genererCorrectionContextuelle(
-            vulnPourRegle('nest-validation-manquante'),
-            correctionBase,
-            '@Body() dto: any'
-        ) as Correction;
-        assert.ok(correction.code.includes('ValidationPipe'));
-        fournisseur.dispose();
-    });
+suite('Corrections : conserver le code ou refuser', () => {
+    for (const [regle, code, attendu, ligne = 1, option] of cas) {
+        test(`${regle} : ${attendu === null ? 'refuse' : 'corrige'} ${code.split('\n')[ligne - 1].trim()}`, () => {
+            const modifications = genererModifications(regle, code, ligne, option);
+            assert.strictEqual(modifications && appliquerModifications(code, modifications), attendu);
+        });
+    }
 });
-

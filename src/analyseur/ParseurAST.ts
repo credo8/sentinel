@@ -100,7 +100,7 @@ export class ParseurAST {
         }
         
         try {
-            const ast = babelParser.parse(code, OPTIONS_PARSING);
+            const ast = babelParser.parse(code, { ...OPTIONS_PARSING, sourceFilename: fichier });
             
             if (cleCache) {
                 this.cacheAST.set(cleCache, {

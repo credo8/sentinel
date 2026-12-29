@@ -9,6 +9,7 @@ import {
     RessourceApprentissage
 } from '../types/Vulnerabilite';
 import { NoeudAvecContexte } from '../analyseur/ParseurAST';
+import { moteurTaintInterFonctions } from '../analyseur/MoteurTaintInterFonctions';
 import { ContexteAnalyse } from '../types/Vulnerabilite';
 
 /**
@@ -456,6 +457,11 @@ export class ReglePathTraversal implements RegleSecurite {
         expr: t.Node,
         contexteNoeud: NoeudAvecContexte
     ): boolean {
+        // Appel à une fonction du projet qui renvoie une entrée utilisateur : getId(req)
+        if (moteurTaintInterFonctions.appelRetourneEntree(expr, contexteNoeud)) {
+            return true;
+        }
+
         // Littéral statique → jamais dangereux
         if (t.isStringLiteral(expr) || t.isNumericLiteral(expr) ||
             t.isBooleanLiteral(expr) || t.isNullLiteral(expr)) {

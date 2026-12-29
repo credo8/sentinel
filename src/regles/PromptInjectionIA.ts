@@ -10,6 +10,7 @@ import {
     Vulnerabilite
 } from '../types/Vulnerabilite';
 import { NoeudAvecContexte } from '../analyseur/ParseurAST';
+import { moteurTaintInterFonctions } from '../analyseur/MoteurTaintInterFonctions';
 
 // ---------------------------------------------------------------------------
 // Types internes
@@ -1082,6 +1083,11 @@ export class ReglePromptInjectionIA implements RegleSecurite {
         contexteNoeud: NoeudAvecContexte,
         contexteAnalyse: ContexteAnalyse
     ): boolean {
+        // Appel à une fonction du projet qui renvoie une entrée utilisateur : getId(req)
+        if (moteurTaintInterFonctions.appelRetourneEntree(valeur, contexteNoeud)) {
+            return true;
+        }
+
         if (t.isIdentifier(valeur)) {
             return this.estVariableDangereuse(valeur.name, contexteNoeud, contexteAnalyse);
         }

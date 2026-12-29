@@ -332,7 +332,7 @@ suite('Regles Detection', () => {
 
     test('detecte secret Stripe hardcode', () => {
         const code = `
-           const STRIPE_SECRET = 'TEST_KEY_DO_NOT_USE';
+           const STRIPE_SECRET = '${'sk_' + 'live_51AbCdEfGhIjKlMnOpQrStUv'}';
         `;
 
         const vulns = analyserRegle(regleSecretsHardcodes, code, 'VariableDeclarator');

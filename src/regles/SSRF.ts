@@ -9,6 +9,7 @@ import {
     RessourceApprentissage
 } from '../types/Vulnerabilite';
 import { NoeudAvecContexte } from '../analyseur/ParseurAST';
+import { moteurTaintInterFonctions } from '../analyseur/MoteurTaintInterFonctions';
 import { ContexteAnalyse } from '../types/Vulnerabilite';
 
 /**
@@ -329,6 +330,11 @@ export class RegleSSRF implements RegleSecurite {
         contexteNoeud: NoeudAvecContexte,
         contexteAnalyse: ContexteAnalyse
     ): boolean {
+        // Appel à une fonction du projet qui renvoie une entrée utilisateur : getId(req)
+        if (moteurTaintInterFonctions.appelRetourneEntree(noeud, contexteNoeud)) {
+            return true;
+        }
+
         // Accès membre : req.body.url, req.query.target, etc.
         if (t.isMemberExpression(noeud)) {
             const nom = this.obtenirNomCompletMembre(noeud);

@@ -616,7 +616,7 @@ export class RegleSecretsHardcodes implements RegleSecurite {
             if (valeurTrimee.length < 8) {
                 return null;
             }
-            if (!this.estChaineHauteEntropie(valeurTrimee)) {
+            if (!this.estChaineHauteEntropie(valeurTrimee) && !this.estSecretCourt(nom, valeurTrimee)) {
                 return null;
             }
         }
@@ -994,6 +994,12 @@ export class RegleSecretsHardcodes implements RegleSecurite {
      * Détecte les chaînes à haute entropie (ressemblant à des secrets générés)
      * Utilise la mesure d'entropie de Shannon simplifiée
      */
+    private estSecretCourt(nom: string, valeur: string): boolean {
+        if (/^[sr]k_live_/.test(valeur)) { return true; }
+        const categories = [/[A-Z]/, /[a-z]/, /[0-9]/, /[^A-Za-z0-9]/].filter((c) => c.test(valeur)).length;
+        return /pass|pwd/i.test(nom) && !/\s/.test(valeur) && categories >= 3;
+    }
+
     private estChaineHauteEntropie(valeur: string): boolean {
         if (valeur.length < 20) { return false; }
 

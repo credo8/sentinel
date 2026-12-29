@@ -1,7 +1,7 @@
 // src/interface/PanneauSecurite.ts
 
 import * as vscode from 'vscode';
-import * as path from 'path';
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import { 
     Vulnerabilite, 
@@ -43,8 +43,10 @@ interface ConfigurationPanneau {
  * Panneau de securite Sentinel
  * Interface webview complete pour visualiser et grer les vulnerabilites
  */
-export class PanneauSecurite {
+export class PanneauSecurite implements vscode.WebviewViewProvider {
     private panneau: vscode.WebviewPanel | undefined;
+    /** Webviews ouvertes : onglet et vue latérale */
+    private readonly webviews = new Set<vscode.Webview>();
     private donnees: DonneesPanneauSecurite;
     private vulnerabilitesParFichier: Map<string, Vulnerabilite[]> = new Map();
     private vulnerabilitesCorrigees: Map<string, Vulnerabilite> = new Map();
@@ -93,28 +95,15 @@ export class PanneauSecurite {
             'sentinelPanneauSecurite',
             'Tableau de Bord Sentinel',
             vscode.ViewColumn.Two,
-            {
-                enableScripts: true,
-                retainContextWhenHidden: true,
-                localResourceRoots: [
-                    vscode.Uri.file(path.join(__dirname, '..', '..', 'media'))
-                ]
-            }
+            { retainContextWhenHidden: true }
         );
-
-        // Configurer le contenu
-        this.panneau.webview.html = this.obtenirHTML();
-        
-        // Configurer les messages
-        this.configurerMessages();
-
-        // Push proactif des données une fois le webview prêt
-        // (complète le request-data envoyé par le webview lui-même)
-        setTimeout(() => { if (this.panneau) { this.rafraichir(); } }, 500);
+        const { webview } = this.panneau;
+        this.installerWebview(webview);
 
         // Configurer la fermeture
         this.panneau.onDidDispose(() => {
             this.panneau = undefined;
+            this.webviews.delete(webview);
             this.arreterRafraichissementAuto();
         });
 
@@ -122,6 +111,22 @@ export class PanneauSecurite {
         if (this.configuration.rafraichissementAuto) {
             this.demarrerRafraichissementAuto();
         }
+    }
+
+    /**
+     * Remplit la vue de la barre latérale (appelé par VS Code)
+     */
+    resolveWebviewView(vue: vscode.WebviewView): void {
+        this.installerWebview(vue.webview);
+        vue.onDidDispose(() => this.webviews.delete(vue.webview));
+    }
+
+    private installerWebview(webview: vscode.Webview): void {
+        const media = vscode.Uri.joinPath(this.contexteExtension!.extensionUri, 'media');
+        webview.options = { enableScripts: true, localResourceRoots: [media] };
+        this.configurerMessages(webview);
+        webview.html = this.obtenirHTML(webview, media);
+        this.webviews.add(webview);
     }
 
     /**
@@ -153,9 +158,7 @@ export class PanneauSecurite {
         this.mettreAJourHistoriqueCorrections(anciennesVulnerabilites, vulnerabilites);
         this.calculerDonnees();
 
-        if (this.panneau) {
-            this.envoyerDonneesAuWebview();
-        }
+        this.envoyerDonneesAuWebview();
     }
 
     /**
@@ -181,9 +184,7 @@ export class PanneauSecurite {
             ligne: vuln.ligne
         });
         this.calculerDonnees();
-        if (this.panneau) {
-            this.envoyerDonneesAuWebview();
-        }
+        this.envoyerDonneesAuWebview();
     }
 
     setRafraichirCallback(callback: () => Promise<void>): void {
@@ -196,24 +197,24 @@ export class PanneauSecurite {
     rafraichir(): void {
         this.calculerDonnees();
         
-        if (this.panneau) {
-            this.envoyerDonneesAuWebview();
-        }
+        this.envoyerDonneesAuWebview();
     }
 
     /**
      * Exporte les donnees du panneau
      */
-    async exporter(format: 'json' | 'html' | 'csv'): Promise<void> {
+    async exporter(): Promise<void> {
+        const format = await vscode.window.showQuickPick(['html', 'csv', 'json'], { placeHolder: 'Format du rapport' });
+        if (!format) {
+            return;
+        }
         const date = new Date().toISOString().split('T')[0];
         const nomFichier = `rapport-sentinel-${date}.${format}`;
         
         const options: vscode.SaveDialogOptions = {
             defaultUri: vscode.Uri.file(nomFichier),
             filters: {
-                'JSON': ['json'],
-                'HTML': ['html'],
-                'CSV': ['csv'],
+                [format.toUpperCase()]: [format],
                 'Tous': ['*']
             }
         };
@@ -313,101 +314,48 @@ export class PanneauSecurite {
     /**
      * Applique toutes les corrections disponibles
      */
-    async appliquerToutesCorrections(): Promise<void> {
-        const vulnerabilites = Array.from(this.vulnerabilitesParFichier.values())
-            .flat()
-            .filter(v => v.correction && !v.ignoree);
-        
+    async appliquerToutesCorrections(fichier?: string): Promise<void> {
+        const vulnerabilites = this.donnees.vulnerabilitesActives.filter((v) =>
+            v.correction && (!fichier || v.fichier === fichier) && this.estATraiter(this.etatsTriageParHash.get(v.hashDetection)));
         if (vulnerabilites.length === 0) {
             vscode.window.showInformationMessage('Aucune correction disponible');
             return;
         }
 
+        const fichiers = new Set(vulnerabilites.map((v) => v.fichier));
         const reponse = await vscode.window.showWarningMessage(
-            `Appliquer ${vulnerabilites.length} correction(s) ?`,
-            'Appliquer tout',
-            'Annuler',
-            'Voir la liste'
+            `Corriger automatiquement ${vulnerabilites.length} problème(s) dans ${fichiers.size} fichier(s) ?`,
+            { modal: true, detail: 'Les cas sans correction fiable sont laissés intacts. Les fichiers modifiés ne sont pas enregistrés : relisez-les avant.' },
+            'Corriger'
         );
-
-        if (reponse !== 'Appliquer tout') {
-            if (reponse === 'Voir la liste') {
-                this.afficherListeCorrections(vulnerabilites);
-            }
+        if (reponse !== 'Corriger') {
             return;
         }
 
-        let succes = 0;
-        let echecs = 0;
-
-        const groupesParFichier = this.grouperVulnerabilitesParFichier(vulnerabilites);
-
-        for (const [fichier, vulnsFichier] of groupesParFichier.entries()) {
-            const uri = this.convertirCheminEnUri(fichier);
-            if (!uri) {
-                echecs += vulnsFichier.length;
-                this.ajouterHistorique('correction_echec', {
-                    fichier,
-                    raison: 'Chemin de fichier invalide',
-                    total: vulnsFichier.length
-                });
-                continue;
-            }
-
-            let document: vscode.TextDocument;
+        let corrigees = 0;
+        let refusees = 0;
+        for (const chemin of fichiers) {
             try {
-                document = await vscode.workspace.openTextDocument(uri);
+                const document = await vscode.workspace.openTextDocument(this.convertirCheminEnUri(chemin)!);
+                const resultat = await vscode.commands.executeCommand<{ corrigees: number; erreurs: string[] } | undefined>(
+                    'sentinel.appliquerToutesCorrections',
+                    document,
+                    { sansConfirmation: true, silencieux: true }
+                );
+                corrigees += resultat?.corrigees ?? 0;
+                refusees += resultat?.erreurs.length ?? 0;
             } catch (erreur) {
-                echecs += vulnsFichier.length;
+                refusees++;
                 this.ajouterHistorique('correction_echec', {
-                    fichier,
-                    raison: erreur instanceof Error ? erreur.message : 'Ouverture du fichier impossible',
-                    total: vulnsFichier.length
+                    fichier: chemin,
+                    raison: erreur instanceof Error ? erreur.message : 'Ouverture du fichier impossible'
                 });
-                continue;
-            }
-
-            for (const vuln of vulnsFichier) {
-                try {
-                    const resultat = await vscode.commands.executeCommand<boolean>(
-                        'sentinel.corrigerVulnerabilite',
-                        document,
-                        vuln,
-                        vuln.correction
-                    );
-
-                    if (resultat) {
-                        succes++;
-                        this.mettreAJourEtatTriage(vuln.hashDetection, {
-                            statut: 'corrigee',
-                            fauxPositif: false
-                        });
-                        this.ajouterHistorique('correction_appliquee', {
-                            id: vuln.id,
-                            nom: vuln.nom,
-                            fichier: vuln.fichier,
-                            ligne: vuln.ligne
-                        });
-                    } else {
-                        echecs++;
-                    }
-                } catch (erreur) {
-                    echecs++;
-                    this.ajouterHistorique('correction_echec', {
-                        id: vuln.id,
-                        nom: vuln.nom,
-                        fichier: vuln.fichier,
-                        ligne: vuln.ligne,
-                        raison: erreur instanceof Error ? erreur.message : 'Erreur inconnue'
-                    });
-                }
             }
         }
 
         vscode.window.showInformationMessage(
-            `${succes} correction(s) appliquée(s), ${echecs} echec(s)`
+            `Sentinel : ${corrigees} problème(s) corrigé(s)${refusees > 0 ? `, ${refusees} à traiter à la main` : ''}.`
         );
-
         this.rafraichir();
     }
 
@@ -485,15 +433,16 @@ export class PanneauSecurite {
             'BASSE': 0
         };
         
-        for (const vuln of vulnerabilitesActives) {
+        const aTraiter = vulnerabilitesActives.filter((v) => this.estATraiter(etatsTriage.get(v.hashDetection)));
+        for (const vuln of aTraiter) {
             distribution[vuln.severite] = (distribution[vuln.severite] || 0) + 1;
         }
         
         // Calculer le score global
-        const scoreGlobal = this.calculerScoreGlobal(vulnerabilitesActives);
+        const scoreGlobal = this.calculerScoreGlobal(aTraiter);
         
         // Generer les recommandations
-        const recommendations = this.genererRecommandations(vulnerabilitesActives);
+        const recommendations = this.genererRecommandations(aTraiter);
         const triage = this.calculerSyntheseTriage(etatsTriage);
         
         this.donnees = {
@@ -501,7 +450,7 @@ export class PanneauSecurite {
             vulnerabilitesActives,
             vulnerabilitesCorrigees,
             statistiques: {
-                totalActives: vulnerabilitesActives.length,
+                totalActives: aTraiter.length,
                 totalCorrigees: vulnerabilitesCorrigees.length,
                 evolution,
                 distribution
@@ -511,6 +460,11 @@ export class PanneauSecurite {
             triage,
             preferencesUI: { ...this.preferencesUI }
         };
+    }
+
+    /** Ni ignorée ni faux positif */
+    private estATraiter(etat: EtatTriageVulnerabilite | undefined): boolean {
+        return !etat?.fauxPositif && etat?.statut !== 'acceptee';
     }
 
     /**
@@ -637,1690 +591,64 @@ export class PanneauSecurite {
     /**
      * Obtient le HTML pour le webview
      */
-    private obtenirHTML(): string {
-        const style = this.obtenirStyles();
-        const script = this.obtenirScripts();
-        
-        return `
-            <!DOCTYPE html>
-            <html lang="fr">
-            <head>
-                <meta charset="UTF-8">
-                <meta name="viewport" content="width=device-width, initial-scale=1.0">
-                <title>Tableau de Bord Sentinel</title>
-                <style>${style}</style>
-            </head>
-            <body>
-                <div class="container">
-                    <!-- En-tte -->
-                    <header class="header">
-                        <h1>Sentinel</h1>
-                        <div class="header-actions">
-                            <button id="btn-rafraichir" class="btn btn-primary">
-                                <span class="icon"></span> Rafraichir
-                            </button>
-                            <button id="btn-exporter" class="btn btn-secondary">
-                                <span class="icon"></span> Exporter
-                            </button>
-                        </div>
-                    </header>
-                    
-                    <!-- Score principal -->
-                    <section class="score-section">
-                        <div class="score-card">
-                            <div class="score-value" id="score-value">--</div>
-                            <div class="score-label">Score de Sécurité</div>
-                            <div class="score-progress">
-                                <div class="progress-bar">
-                                    <div class="progress-fill" id="progress-fill"></div>
-                                </div>
-                            </div>
-                            <div class="score-details">
-                                <span id="score-details">Chargement...</span>
-                            </div>
-                            <div class="evolution-bar" id="evolution-bar">
-                                <span class="evolution-item">
-                                    <span class="evolution-label">Aujourd'hui</span>
-                                    <span class="evolution-value" id="evol-jour">0</span>
-                                </span>
-                                <span class="evolution-sep">·</span>
-                                <span class="evolution-item">
-                                    <span class="evolution-label">Cette semaine</span>
-                                    <span class="evolution-value" id="evol-semaine">0</span>
-                                </span>
-                                <span class="evolution-sep">·</span>
-                                <span class="evolution-item">
-                                    <span class="evolution-label">Ce mois</span>
-                                    <span class="evolution-value" id="evol-mois">0</span>
-                                </span>
-                            </div>
-                        </div>
-
-                        <div class="stats-cards">
-                            <div class="stat-card critical">
-                                <div class="stat-value" id="stat-critique">0</div>
-                                <div class="stat-label">Critiques</div>
-                            </div>
-                            <div class="stat-card high">
-                                <div class="stat-value" id="stat-haute">0</div>
-                                <div class="stat-label">Hautes</div>
-                            </div>
-                            <div class="stat-card medium">
-                                <div class="stat-value" id="stat-moyenne">0</div>
-                                <div class="stat-label">Moyennes</div>
-                            </div>
-                            <div class="stat-card low">
-                                <div class="stat-value" id="stat-basse">0</div>
-                                <div class="stat-label">Basses</div>
-                            </div>
-                        </div>
-                    </section>
-
-                    <!-- Synthèse triage -->
-                    <section class="triage-summary-section" id="triage-summary-section">
-                        <div class="triage-summary-bar">
-                            <div class="triage-badge badge-revoir">
-                                <span class="badge-count" id="triage-a-revoir">0</span>
-                                <span class="badge-label">À revoir</span>
-                            </div>
-                            <div class="triage-badge badge-acceptee">
-                                <span class="badge-count" id="triage-acceptees">0</span>
-                                <span class="badge-label">Ignorées</span>
-                            </div>
-                            <div class="triage-badge badge-faux-positif">
-                                <span class="badge-count" id="triage-faux-positifs">0</span>
-                                <span class="badge-label">Faux positifs</span>
-                            </div>
-
-                            <div class="triage-badge badge-corrigee">
-                                <span class="badge-count" id="triage-corrigees">0</span>
-                                <span class="badge-label">Corrigées</span>
-                            </div>
-                        </div>
-                    </section>
-
-                    
-                    <!-- Graphiques (optionnel) -->
-                    <section class="charts-section" id="charts-section" style="display: none;">
-                        <div class="chart-container">
-                            <canvas id="chart-distribution"></canvas>
-                        </div>
-                        <div class="chart-container">
-                            <canvas id="chart-evolution"></canvas>
-                        </div>
-                    </section>
-                    
-                    <!-- Liste des vulnerabilites -->
-                    <section class="vulnerabilities-section">
-                        <div class="section-header">
-                            <h2>Vulnérabilités Actives</h2>
-                            <div class="filters">
-                                <div class="triage-tabs" id="triage-tabs">
-                                    <button class="triage-tab active" data-view="actives" type="button">Actives</button>
-                                    <button class="triage-tab" data-view="faux_positifs" type="button">Faux positifs</button>
-                                    <button class="triage-tab" data-view="ignorees" type="button">Ignorées</button>
-                                    <button class="triage-tab" data-view="corrigees" type="button">Corrigées</button>
-                                </div>
-                                <select id="filter-severite" class="filter-select">
-                                    <option value="all">Toutes severitées</option>
-                                    <option value="CRITIQUE">Critiques</option>
-                                    <option value="HAUTE">Hautes</option>
-                                    <option value="MOYENNE">Moyennes</option>
-                                    <option value="BASSE">Basses</option>
-                                </select>
-                                <input type="text" id="filter-search" class="filter-search" placeholder="Rechercher...">
-                            </div>
-                        </div>
-                        
-                        <div class="vulnerabilities-list" id="vulnerabilities-list">
-                            <div class="loading">Chargement des vulnérabilitées...</div>
-                        </div>
-                        
-                        <div class="pagination" id="pagination">
-                            <!-- Genere dynamiquement -->
-                        </div>
-                    </section>
-                    
-                    <!-- Recommandations -->
-                    <section class="reco-section" id="reco-section">
-                        <div class="section-header">
-                            <h2>Recommandations <span id="reco-score-badge" class="reco-score-badge"></span></h2>
-                        </div>
-                        <div class="reco-grid">
-                            <div class="reco-col">
-                                <div class="reco-col-title">Actions immédiates</div>
-                                <ul id="reco-immediates" class="reco-list"></ul>
-                            </div>
-                            <div class="reco-col">
-                                <div class="reco-col-title">À terme</div>
-                                <ul id="reco-longterm" class="reco-list"></ul>
-                            </div>
-                        </div>
-                    </section>
-
-                    <!-- Historique des actions -->
-                    <section class="historique-section" id="historique-section">
-                        <div class="section-header">
-                            <h2>Historique des actions</h2>
-                            <span class="historique-count" id="historique-count">0 événement(s)</span>
-                        </div>
-                        <div class="historique-list" id="historique-list">
-                            <div class="historique-empty">Aucune action enregistrée.</div>
-                        </div>
-                    </section>
-
-                    <!-- Pied de page -->
-                    <footer class="footer">
-                        <div class="footer-text">
-                            <div class="footer-title">Analyseur de Sécurité Sentinel</div>
-                            <div class="footer-authors">Développé par <strong>DOSSEH Crédel</strong> &amp; <strong>TOGBEDJI Jude</strong></div>
-                        </div>
-                        <span class="footer-clock" id="last-update">--</span>
-                    </footer>
-                </div>
-
-                <!-- Modal export -->
-                <div id="modal-export" class="modal" style="display: none;">
-                    <div class="modal-content">
-                        <h3>Exporter le Rapport</h3>
-                        <div class="export-options">
-                            <button class="export-option" data-format="json">JSON</button>
-                            <button class="export-option" data-format="html">HTML</button>
-                            <button class="export-option" data-format="csv">CSV</button>
-                        </div>
-                        <button class="btn btn-secondary" id="btn-cancel-export">Annuler</button>
-                    </div>
-                </div>
-                
-                <script>${script}</script>
-            </body>
-            </html>
-        `;
-    }
-
-    /**
-     * Obtient les styles CSS
-     */
-    private obtenirStyles(): string {
-        return `
-            :root {
-                --color-critical: #c0392b;
-                --color-high: #e67e22;
-                --color-medium: #d4ac0d;
-                --color-low: #208a5e;
-                --color-safe: #1e5f7a;
-
-                --accent: #1e5f7a;
-                --accent-secondary: #208a5e;
-                --accent-soft: rgba(30, 95, 122, 0.12);
-                --accent-glow: rgba(30, 95, 122, 0.25);
-
-                /* Palette principale : bleu/vert clair */
-                --bg-primary: #e8f4f0;
-                --bg-secondary: #d4ebe5;
-                --bg-card: #f0f9f6;
-                --bg-card-hover: #e0f4ee;
-                --bg-input: #daeef8;
-                --text-primary: #0f2e38;
-                --text-secondary: #2a6070;
-                --border-color: rgba(30, 95, 122, 0.25);
-                --border-subtle: rgba(30, 95, 122, 0.12);
-
-                --shadow: 0 2px 12px rgba(30, 95, 122, 0.12);
-                --shadow-lg: 0 8px 32px rgba(30, 95, 122, 0.18);
-                --glow-critical: 0 0 12px rgba(192, 57, 43, 0.25);
-                --border-radius: 12px;
-
-                font-family: "Segoe UI Variable", "Segoe UI", "IBM Plex Sans", "Source Sans 3", sans-serif;
-            }
-
-            * {
-                margin: 0;
-                padding: 0;
-                box-sizing: border-box;
-            }
-
-            body {
-                background:
-                    radial-gradient(ellipse at 0% 0%, rgba(30, 95, 122, 0.08) 0%, transparent 55%),
-                    radial-gradient(ellipse at 100% 100%, rgba(32, 138, 94, 0.07) 0%, transparent 50%),
-                    linear-gradient(160deg, #e8f4f0 0%, #daeef8 60%, #d4ebe5 100%);
-                background-attachment: fixed;
-                color: var(--text-primary);
-                line-height: 1.6;
-                padding: 0;
-                margin: 0;
-                font-size: 14px;
-                min-height: 100vh;
-            }
-            
-            .container {
-                max-width: 1400px;
-                margin: 0 auto;
-                padding: 20px;
-            }
-            
-            /* En-tête */
-            .header {
-                display: flex;
-                justify-content: space-between;
-                align-items: center;
-                margin-bottom: 30px;
-                padding: 20px 24px;
-                background: rgba(240, 249, 246, 0.85);
-                border: 1px solid var(--border-color);
-                border-radius: var(--border-radius);
-                backdrop-filter: blur(8px);
-                box-shadow: var(--shadow);
-            }
-
-            .header h1 {
-                font-size: 22px;
-                font-weight: 700;
-                background: linear-gradient(90deg, #1e5f7a, #208a5e);
-                -webkit-background-clip: text;
-                -webkit-text-fill-color: transparent;
-                background-clip: text;
-                letter-spacing: -0.3px;
-            }
-            
-            .header-actions {
-                display: flex;
-                gap: 10px;
-            }
-            
-            /* Boutons */
-            .btn {
-                padding: 8px 16px;
-                border: none;
-                border-radius: var(--border-radius);
-                cursor: pointer;
-                font-size: 14px;
-                font-weight: 500;
-                display: inline-flex;
-                align-items: center;
-                gap: 6px;
-                transition: all 0.2s;
-            }
-            
-            .btn-primary {
-                background: linear-gradient(135deg, #1e5f7a, #155068);
-                color: white;
-                box-shadow: 0 2px 12px rgba(30, 95, 122, 0.35);
-            }
-
-            .btn-primary:hover {
-                background: linear-gradient(135deg, #256e8d, #1e5f7a);
-                box-shadow: 0 4px 18px rgba(30, 95, 122, 0.5);
-                transform: translateY(-1px);
-            }
-
-            .btn-secondary {
-                background-color: rgba(30, 95, 122, 0.07);
-                color: var(--text-primary);
-                border: 1px solid var(--border-color);
-            }
-
-            .btn-secondary:hover {
-                background-color: var(--accent-soft);
-                border-color: var(--accent);
-            }
-
-            .btn-success {
-                background: linear-gradient(135deg, #208a5e, #1a7350);
-                color: white;
-                box-shadow: 0 2px 12px rgba(32, 138, 94, 0.35);
-            }
-
-            .btn-success:hover {
-                background: linear-gradient(135deg, #27a370, #208a5e);
-                transform: translateY(-1px);
-            }
-
-            .btn-link {
-                background: none;
-                color: var(--text-secondary);
-                padding: 4px 8px;
-            }
-
-            .btn-link:hover {
-                color: var(--text-primary);
-                background-color: var(--accent-soft);
-            }
-            
-            /* Score section */
-            .score-section {
-                display: grid;
-                grid-template-columns: 1fr 2fr;
-                gap: 30px;
-                margin-bottom: 30px;
-            }
-
-            @media (max-width: 1024px) {
-                .score-section {
-                    grid-template-columns: 1fr;
-                }
-            }
-            
-            .score-card {
-                background: linear-gradient(145deg, rgba(240, 249, 246, 0.98), rgba(212, 235, 229, 0.95));
-                border: 1px solid var(--border-color);
-                padding: 30px;
-                border-radius: var(--border-radius);
-                box-shadow: var(--shadow-lg);
-                text-align: center;
-                position: relative;
-                overflow: hidden;
-            }
-
-            .score-card::before {
-                content: '';
-                position: absolute;
-                top: -40px;
-                left: 50%;
-                transform: translateX(-50%);
-                width: 180px;
-                height: 180px;
-                background: radial-gradient(circle, rgba(30,95,122,0.10), transparent 70%);
-                pointer-events: none;
-            }
-
-            .score-value {
-                font-size: 64px;
-                font-weight: 800;
-                line-height: 1;
-                margin-bottom: 8px;
-                text-shadow: 0 0 30px currentColor;
-                transition: color 0.4s ease;
-            }
-
-            .score-label {
-                font-size: 15px;
-                font-weight: 600;
-                letter-spacing: 0.5px;
-                text-transform: uppercase;
-                color: var(--text-secondary);
-                margin-bottom: 20px;
-            }
-
-            .score-progress {
-                margin: 20px 0;
-            }
-
-            .progress-bar {
-                height: 8px;
-                background-color: rgba(30, 95, 122, 0.08);
-                border-radius: 4px;
-                overflow: hidden;
-                border: 1px solid var(--border-subtle);
-            }
-
-            .progress-fill {
-                height: 100%;
-                background: linear-gradient(90deg, #e53e3e 0%, #f6873f 35%, #ecc94b 60%, #38a169 85%, #00c9a7 100%);
-                border-radius: 4px;
-                transition: width 0.6s cubic-bezier(0.4,0,0.2,1);
-                box-shadow: 0 0 10px rgba(0,201,167,0.4);
-            }
-
-            .score-details {
-                font-size: 13px;
-                color: var(--text-secondary);
-                margin-top: 8px;
-            }
-
-            .stats-cards {
-                display: grid;
-                grid-template-columns: repeat(2, 1fr);
-                gap: 14px;
-            }
-
-            @media (max-width: 768px) {
-                .stats-cards {
-                    grid-template-columns: 1fr;
-                }
-            }
-
-            .stat-card {
-                background: rgba(240, 249, 246, 0.9);
-                border: 1px solid var(--border-subtle);
-                padding: 20px;
-                border-radius: var(--border-radius);
-                box-shadow: var(--shadow);
-                text-align: center;
-                border-left: 3px solid;
-                transition: transform 0.2s, box-shadow 0.2s;
-            }
-
-            .stat-card:hover {
-                transform: translateY(-2px);
-                box-shadow: var(--shadow-lg);
-            }
-
-            .stat-card.critical {
-                border-left-color: var(--color-critical);
-                background: linear-gradient(135deg, rgba(192,57,43,0.08) 0%, rgba(240,249,246,0.9) 60%);
-            }
-            .stat-card.high {
-                border-left-color: var(--color-high);
-                background: linear-gradient(135deg, rgba(230,126,34,0.08) 0%, rgba(240,249,246,0.9) 60%);
-            }
-            .stat-card.medium {
-                border-left-color: var(--color-medium);
-                background: linear-gradient(135deg, rgba(212,172,13,0.08) 0%, rgba(240,249,246,0.9) 60%);
-            }
-            .stat-card.low {
-                border-left-color: var(--color-low);
-                background: linear-gradient(135deg, rgba(32,138,94,0.08) 0%, rgba(240,249,246,0.9) 60%);
-            }
-
-            .stat-value {
-                font-size: 34px;
-                font-weight: 800;
-                line-height: 1;
-                margin-bottom: 6px;
-            }
-
-            .stat-label {
-                font-size: 12px;
-                font-weight: 600;
-                text-transform: uppercase;
-                letter-spacing: 0.5px;
-                color: var(--text-secondary);
-            }
-            
-            /* Graphiques */
-            .charts-section {
-                display: grid;
-                grid-template-columns: repeat(2, 1fr);
-                gap: 30px;
-                margin-bottom: 30px;
-            }
-            
-            @media (max-width: 1024px) {
-                .charts-section {
-                    grid-template-columns: 1fr;
-                }
-            }
-            
-            .chart-container {
-                background-color: var(--bg-card);
-                padding: 20px;
-                border-radius: var(--border-radius);
-                box-shadow: var(--shadow);
-            }
-            
-            /* Vulnérabilités */
-            .vulnerabilities-section {
-                background: rgba(240, 249, 246, 0.9);
-                border: 1px solid var(--border-subtle);
-                padding: 28px;
-                border-radius: var(--border-radius);
-                box-shadow: var(--shadow-lg);
-                margin-bottom: 30px;
-                backdrop-filter: blur(6px);
-            }
-            
-            .section-header {
-                display: flex;
-                justify-content: space-between;
-                align-items: center;
-                margin-bottom: 20px;
-                flex-wrap: wrap;
-                gap: 15px;
-            }
-            
-            .section-header h2 {
-                font-size: 20px;
-                font-weight: 600;
-            }
-            
-            .filters {
-                display: flex;
-                gap: 10px;
-                flex-wrap: wrap;
-            }
-
-            .triage-tabs {
-                display: inline-flex;
-                background: rgba(30, 95, 122, 0.06);
-                border: 1px solid var(--border-subtle);
-                border-radius: 999px;
-                padding: 3px;
-                gap: 2px;
-            }
-
-            .triage-tab {
-                border: none;
-                background: transparent;
-                color: var(--text-secondary);
-                border-radius: 999px;
-                padding: 5px 14px;
-                cursor: pointer;
-                font-size: 12px;
-                font-weight: 600;
-                transition: all 0.2s;
-            }
-
-            .triage-tab:hover {
-                color: var(--text-primary);
-                background: rgba(255,255,255,0.06);
-            }
-
-            .triage-tab.active {
-                background: linear-gradient(135deg, #1e5f7a, #155068);
-                color: white;
-                box-shadow: 0 2px 10px rgba(30,95,122,0.35);
-            }
-
-            .filter-select, .filter-search {
-                padding: 8px 12px;
-                border: 1px solid var(--border-subtle);
-                border-radius: var(--border-radius);
-                background-color: rgba(255,255,255,0.7);
-                color: var(--text-primary);
-                font-size: 13px;
-                transition: border-color 0.2s;
-            }
-
-            .filter-select:focus, .filter-search:focus {
-                outline: none;
-                border-color: var(--accent);
-                box-shadow: 0 0 0 2px var(--accent-glow);
-            }
-
-            .filter-search {
-                min-width: 200px;
-            }
-            
-            .vulnerabilities-list {
-                min-height: 300px;
-            }
-            
-            .vulnerability-item {
-                padding: 16px;
-                border: 1px solid var(--border-subtle);
-                border-radius: var(--border-radius);
-                margin-bottom: 10px;
-                background: rgba(255,255,255,0.75);
-                transition: all 0.2s;
-                cursor: pointer;
-            }
-
-            .vulnerability-item:hover {
-                border-color: var(--border-color);
-                background: rgba(30, 95, 122, 0.06);
-                transform: translateX(2px);
-            }
-
-            .vulnerability-item.critical { border-left: 3px solid var(--color-critical); }
-            .vulnerability-item.high { border-left: 3px solid var(--color-high); }
-            .vulnerability-item.medium { border-left: 3px solid var(--color-medium); }
-            .vulnerability-item.low { border-left: 3px solid var(--color-low); }
-
-            .vulnerability-header {
-                display: flex;
-                justify-content: space-between;
-                align-items: center;
-                margin-bottom: 8px;
-            }
-
-            .vulnerability-title {
-                font-weight: 600;
-                font-size: 15px;
-            }
-
-            .vulnerability-severity {
-                padding: 3px 10px;
-                border-radius: 999px;
-                font-size: 11px;
-                font-weight: 700;
-                text-transform: uppercase;
-                letter-spacing: 0.5px;
-            }
-
-            .severity-critique { background-color: var(--color-critical); color: #fff; box-shadow: var(--glow-critical); }
-            .severity-haute    { background-color: var(--color-high);     color: #fff; }
-            .severity-moyenne  { background-color: #b8860b;               color: #fff; }
-            .severity-basse    { background-color: var(--color-low);      color: #fff; }
-
-            .vulnerability-details {
-                font-size: 13px;
-                color: var(--text-secondary);
-                margin-bottom: 8px;
-                line-height: 1.5;
-            }
-
-            .vulnerability-file {
-                font-family: "Cascadia Code", "Fira Code", "Consolas", monospace;
-                background-color: rgba(30, 95, 122, 0.07);
-                border: 1px solid var(--border-subtle);
-                padding: 2px 8px;
-                border-radius: 4px;
-                font-size: 11px;
-                color: var(--text-secondary);
-            }
-
-            .vulnerability-actions {
-                display: flex;
-                gap: 8px;
-                margin-top: 10px;
-            }
-
-            .vulnerability-triage {
-                display: flex;
-                align-items: center;
-                gap: 10px;
-                margin-top: 8px;
-                flex-wrap: wrap;
-            }
-
-            .triage-select {
-                border: 1px solid var(--border-subtle);
-                background: rgba(255,255,255,0.75);
-                color: var(--text-primary);
-                border-radius: 6px;
-                padding: 4px 8px;
-                font-size: 12px;
-            }
-
-
-            .pagination {
-                display: flex;
-                justify-content: center;
-                gap: 8px;
-                margin-top: 20px;
-            }
-
-            .page-btn {
-                padding: 6px 14px;
-                border: 1px solid var(--border-subtle);
-                background: rgba(255,255,255,0.7);
-                color: var(--text-secondary);
-                border-radius: 6px;
-                cursor: pointer;
-                font-size: 13px;
-                transition: all 0.2s;
-            }
-
-            .page-btn.active {
-                background: linear-gradient(135deg, #1e5f7a, #155068);
-                color: white;
-                border-color: transparent;
-                box-shadow: 0 2px 10px rgba(30,95,122,0.35);
-            }
-
-            .page-btn:hover:not(.active) {
-                background: var(--accent-soft);
-                border-color: var(--accent);
-                color: var(--text-primary);
-            }
-
-            /* Évolution corrections */
-            .evolution-bar {
-                display: flex;
-                justify-content: center;
-                align-items: center;
-                gap: 8px;
-                margin-top: 16px;
-                padding-top: 14px;
-                border-top: 1px solid var(--border-subtle);
-                flex-wrap: wrap;
-            }
-            .evolution-item {
-                display: flex;
-                flex-direction: column;
-                align-items: center;
-                gap: 2px;
-            }
-            .evolution-label {
-                font-size: 10px;
-                font-weight: 600;
-                text-transform: uppercase;
-                letter-spacing: 0.4px;
-                color: var(--text-secondary);
-            }
-            .evolution-value {
-                font-size: 22px;
-                font-weight: 800;
-                color: var(--accent-secondary);
-                line-height: 1;
-            }
-            .evolution-sep { color: var(--border-color); font-size: 18px; line-height: 1; margin-top: 8px; }
-
-            /* Synthèse triage */
-            .triage-summary-section {
-                margin-bottom: 24px;
-            }
-            .triage-summary-bar {
-                display: flex;
-                gap: 10px;
-                flex-wrap: wrap;
-            }
-            .triage-badge {
-                flex: 1;
-                min-width: 100px;
-                display: flex;
-                flex-direction: column;
-                align-items: center;
-                padding: 14px 10px;
-                border-radius: var(--border-radius);
-                border: 1px solid var(--border-subtle);
-                background: rgba(240, 249, 246, 0.85);
-                gap: 4px;
-                transition: transform 0.15s;
-            }
-            .triage-badge:hover { transform: translateY(-2px); }
-            .badge-count {
-                font-size: 26px;
-                font-weight: 800;
-                line-height: 1;
-            }
-            .badge-label {
-                font-size: 11px;
-                font-weight: 600;
-                text-transform: uppercase;
-                letter-spacing: 0.4px;
-                color: var(--text-secondary);
-            }
-            .badge-revoir { border-left: 3px solid #e67e22; }
-            .badge-revoir .badge-count { color: #e67e22; }
-            .badge-acceptee { border-left: 3px solid #208a5e; }
-            .badge-acceptee .badge-count { color: #208a5e; }
-            .badge-faux-positif { border-left: 3px solid #7f8c8d; }
-            .badge-faux-positif .badge-count { color: #7f8c8d; }
-
-            .badge-corrigee { border-left: 3px solid #1e5f7a; }
-            .badge-corrigee .badge-count { color: #1e5f7a; }
-
-            /* Recommandations */
-            .reco-section {
-                background: rgba(240, 249, 246, 0.9);
-                border: 1px solid var(--border-subtle);
-                padding: 24px 28px;
-                border-radius: var(--border-radius);
-                box-shadow: var(--shadow);
-                margin-bottom: 24px;
-                backdrop-filter: blur(6px);
-            }
-            .reco-score-badge {
-                font-size: 12px;
-                padding: 2px 10px;
-                border-radius: 999px;
-                font-weight: 700;
-                vertical-align: middle;
-            }
-            .reco-grid {
-                display: grid;
-                grid-template-columns: 1fr 1fr;
-                gap: 24px;
-            }
-            @media (max-width: 768px) { .reco-grid { grid-template-columns: 1fr; } }
-            .reco-col-title {
-                font-size: 11px;
-                font-weight: 700;
-                text-transform: uppercase;
-                letter-spacing: 0.5px;
-                color: var(--text-secondary);
-                margin-bottom: 10px;
-            }
-            .reco-list {
-                list-style: none;
-                padding: 0;
-                margin: 0;
-            }
-            .reco-list li {
-                display: flex;
-                align-items: flex-start;
-                gap: 8px;
-                padding: 8px 12px;
-                background: rgba(30,95,122,0.05);
-                border-left: 3px solid var(--accent);
-                border-radius: 0 6px 6px 0;
-                margin-bottom: 7px;
-                font-size: 13px;
-                color: var(--text-primary);
-                line-height: 1.5;
-            }
-            .reco-list li:hover { background: rgba(30,95,122,0.09); }
-            .reco-icon { font-size: 14px; flex-shrink: 0; line-height: 1.5; }
-            .reco-empty {
-                color: var(--text-secondary);
-                font-style: italic;
-                font-size: 13px;
-                padding: 6px 0;
-            }
-
-            /* Historique */
-            .historique-section {
-                background: rgba(240, 249, 246, 0.9);
-                border: 1px solid var(--border-subtle);
-                padding: 24px 28px;
-                border-radius: var(--border-radius);
-                box-shadow: var(--shadow);
-                margin-bottom: 24px;
-                backdrop-filter: blur(6px);
-            }
-            .historique-section .section-header {
-                margin-bottom: 14px;
-            }
-            .historique-count {
-                font-size: 12px;
-                color: var(--text-secondary);
-                background: rgba(30,95,122,0.08);
-                border: 1px solid var(--border-subtle);
-                border-radius: 999px;
-                padding: 2px 10px;
-                font-weight: 600;
-            }
-            .historique-list { display: flex; flex-direction: column; gap: 6px; }
-            .historique-item {
-                display: flex;
-                align-items: flex-start;
-                gap: 10px;
-                padding: 8px 12px;
-                background: rgba(255,255,255,0.6);
-                border: 1px solid var(--border-subtle);
-                border-radius: 8px;
-                font-size: 12px;
-            }
-            .historique-icon { font-size: 14px; flex-shrink: 0; }
-            .historique-action { font-weight: 600; color: var(--text-primary); }
-            .historique-details { color: var(--text-secondary); margin-top: 1px; }
-            .historique-date {
-                margin-left: auto;
-                font-size: 11px;
-                color: var(--text-secondary);
-                white-space: nowrap;
-                flex-shrink: 0;
-            }
-            .historique-empty {
-                color: var(--text-secondary);
-                font-style: italic;
-                font-size: 13px;
-                padding: 10px 0;
-            }
-
-            /* Pied de page */
-            .footer {
-                display: flex;
-                justify-content: space-between;
-                align-items: center;
-                padding: 16px 24px;
-                border-top: 1px solid var(--border-subtle);
-                background: linear-gradient(90deg, rgba(30,95,122,0.06) 0%, rgba(32,138,94,0.04) 100%);
-                border-radius: 0 0 var(--border-radius) var(--border-radius);
-                flex-wrap: wrap;
-                gap: 10px;
-            }
-
-            .footer-text {
-                display: flex;
-                flex-direction: column;
-                gap: 2px;
-            }
-
-            .footer-title {
-                font-size: 13px;
-                font-weight: 700;
-                color: var(--text-primary);
-                letter-spacing: -0.2px;
-            }
-
-            .footer-authors {
-                font-size: 11px;
-                color: var(--text-secondary);
-            }
-
-            .footer-clock {
-                font-size: 12px;
-                color: var(--text-secondary);
-                font-variant-numeric: tabular-nums;
-                letter-spacing: 0.2px;
-            }
-
-            /* Modals */
-            .modal {
-                position: fixed;
-                top: 0;
-                left: 0;
-                width: 100%;
-                height: 100%;
-                background-color: rgba(0, 0, 0, 0.65);
-                backdrop-filter: blur(4px);
-                display: flex;
-                align-items: center;
-                justify-content: center;
-                z-index: 1000;
-            }
-
-            .modal-content {
-                background: linear-gradient(145deg, #f0f9f6, #d4ebe5);
-                border: 1px solid var(--border-color);
-                padding: 30px;
-                border-radius: var(--border-radius);
-                box-shadow: var(--shadow-lg);
-                max-width: 500px;
-                width: 90%;
-            }
-
-            .modal h3 {
-                margin-bottom: 20px;
-                font-size: 18px;
-                font-weight: 700;
-            }
-
-            .export-options {
-                display: grid;
-                grid-template-columns: repeat(3, 1fr);
-                gap: 12px;
-                margin-bottom: 20px;
-            }
-
-            .export-option {
-                padding: 14px;
-                border: 1px solid var(--border-subtle);
-                border-radius: var(--border-radius);
-                background: rgba(255,255,255,0.7);
-                cursor: pointer;
-                text-align: center;
-                font-weight: 600;
-                font-size: 13px;
-                transition: all 0.2s;
-            }
-
-            .export-option:hover {
-                border-color: var(--accent);
-                background: var(--accent-soft);
-                color: var(--text-primary);
-                transform: translateY(-2px);
-                box-shadow: 0 4px 14px rgba(30,95,122,0.18);
-            }
-
-            .form-group {
-                margin-bottom: 14px;
-            }
-
-            .form-group label {
-                display: block;
-                margin-bottom: 5px;
-                font-weight: 500;
-                font-size: 13px;
-                color: var(--text-secondary);
-            }
-
-            .form-group input[type="checkbox"] {
-                margin-right: 8px;
-                accent-color: var(--accent);
-            }
-
-            .form-group input[type="number"],
-            .form-group select {
-                width: 100%;
-                padding: 8px 12px;
-                border: 1px solid var(--border-subtle);
-                border-radius: var(--border-radius);
-                background-color: rgba(255,255,255,0.8);
-                color: var(--text-primary);
-                font-size: 13px;
-            }
-
-            .form-group input:focus,
-            .form-group select:focus {
-                outline: none;
-                border-color: var(--accent);
-                box-shadow: 0 0 0 2px var(--accent-glow);
-            }
-
-            .form-actions {
-                display: flex;
-                gap: 10px;
-                margin-top: 20px;
-            }
-
-            /* États */
-            .loading {
-                text-align: center;
-                padding: 50px;
-                color: var(--text-secondary);
-                font-size: 14px;
-            }
-
-            .loading::before {
-                content: '';
-                display: block;
-                width: 36px;
-                height: 36px;
-                border: 3px solid var(--border-subtle);
-                border-top-color: var(--accent);
-                border-radius: 50%;
-                margin: 0 auto 16px;
-                animation: spin 0.8s linear infinite;
-            }
-
-            @keyframes spin {
-                to { transform: rotate(360deg); }
-            }
-
-            .empty-state {
-                text-align: center;
-                padding: 60px 20px;
-                color: var(--text-secondary);
-            }
-
-            .empty-state-icon {
-                font-size: 48px;
-                margin-bottom: 16px;
-                opacity: 0.4;
-            }
-
-            .hidden {
-                display: none !important;
-            }
-
-            /* Scrollbar */
-            ::-webkit-scrollbar {
-                width: 6px;
-                height: 6px;
-            }
-            ::-webkit-scrollbar-track {
-                background: var(--bg-primary);
-            }
-            ::-webkit-scrollbar-thumb {
-                background: rgba(30,95,122,0.35);
-                border-radius: 3px;
-            }
-            ::-webkit-scrollbar-thumb:hover {
-                background: rgba(30,95,122,0.6);
-            }
-
-            /* Selection */
-            ::selection {
-                background: rgba(30,95,122,0.25);
-                color: var(--text-primary);
-            }
-
-        `;
-    }
-
-    /**
-     * Obtient les scripts JavaScript
-     */
-    private obtenirScripts(): string {
-        return `
-            const vscode = acquireVsCodeApi();
-            let currentData = null;
-            let currentPage = 1;
-            const itemsPerPage = 10;
-            let currentTriageView = 'actives';
-            let uiPrefsApplied = false;
-            
-            // Gestion des messages depuis l'extension
-            window.addEventListener('message', event => {
-                try {
-                    const message = event.data;
-                    switch (message.type) {
-                        case 'update-data':
-                            currentData = message.data;
-                            if (!uiPrefsApplied) {
-                                applyUIPreferencesFromData();
-                                uiPrefsApplied = true;
-                            }
-                            updateDashboard();
-                            break;
-                        case 'show-message':
-                            showMessage(message.content, message.severity);
-                            break;
-                    }
-                } catch(e) {
-                    console.error('Sentinel dashboard message error:', e);
-                }
-            });
-
-            // Initialisation — résistant à la situation où DOMContentLoaded est déjà passé
-            function initApp() {
-                initializeEventListeners();
-                vscode.postMessage({ type: 'request-data' });
-                // Relance si aucune donnée reçue après 2 s (race condition au chargement)
-                setTimeout(() => {
-                    if (!currentData) { vscode.postMessage({ type: 'request-data' }); }
-                }, 2000);
-            }
-            if (document.readyState === 'loading') {
-                document.addEventListener('DOMContentLoaded', initApp);
-            } else {
-                initApp();
-            }
-            
-            function initializeEventListeners() {
-                document.getElementById('btn-rafraichir').addEventListener('click', () => {
-                    vscode.postMessage({ type: 'rafraichir' });
-                });
-
-                document.getElementById('btn-exporter').addEventListener('click', () => {
-                    showModal('modal-export');
-                });
-
-                // Filtres
-                document.querySelectorAll('.triage-tab').forEach((tab) => {
-                    tab.addEventListener('click', () => {
-                        setTriageView(tab.dataset.view || 'actives');
-                        filterVulnerabilities();
-                    });
-                });
-                document.getElementById('filter-severite').addEventListener('change', filterVulnerabilities);
-                document.getElementById('filter-search').addEventListener('input', filterVulnerabilities);
-
-                // Modal export
-                document.getElementById('btn-cancel-export').addEventListener('click', () => {
-                    hideModal('modal-export');
-                });
-                document.querySelectorAll('.export-option').forEach(btn => {
-                    btn.addEventListener('click', () => {
-                        vscode.postMessage({ type: 'exporter', format: btn.dataset.format });
-                        hideModal('modal-export');
-                    });
-                });
-                document.querySelectorAll('.modal').forEach(modal => {
-                    modal.addEventListener('click', (e) => {
-                        if (e.target === modal) modal.style.display = 'none';
-                    });
-                });
-
-                setTriageView('actives');
-                startClock();
-            }
-            
-            function updateDashboard() {
-                if (!currentData) return;
-                try {
-                    updateScore();
-                    updateStatistics();
-                    updateEvolution();
-                    updateTriageSummary();
-                    updateVulnerabilitiesList();
-                    updateRecommendations();
-                    updateHistorique();
-                } catch(e) {
-                    console.error('Sentinel updateDashboard error:', e);
-                }
-            }
-
-            function startClock() {
-                function tick() {
-                    const el = document.getElementById('last-update');
-                    if (!el) return;
-                    const now = new Date();
-                    const date = now.toLocaleDateString('fr-FR', { day: '2-digit', month: '2-digit', year: 'numeric' });
-                    const time = now.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-                    el.textContent = date + '  ' + time;
-                }
-                tick();
-                setInterval(tick, 1000);
-            }
-
-            function updateScore() {
-                const score = currentData.scoreGlobal;
-                const scoreElement = document.getElementById('score-value');
-                const progressElement = document.getElementById('progress-fill');
-                const detailsElement = document.getElementById('score-details');
-                
-                if (scoreElement) {
-                    scoreElement.textContent = score;
-                    
-                    // Couleur selon le score
-                    if (score >= 80) scoreElement.style.color = 'var(--color-safe)';
-                    else if (score >= 60) scoreElement.style.color = 'var(--color-low)';
-                    else if (score >= 40) scoreElement.style.color = 'var(--color-medium)';
-                    else if (score >= 20) scoreElement.style.color = 'var(--color-high)';
-                    else scoreElement.style.color = 'var(--color-critical)';
-                }
-                
-                if (progressElement) {
-                    progressElement.style.width = score + '%';
-                }
-                
-                if (detailsElement) {
-                    const total = currentData.statistiques.totalActives;
-                    const corrigees = currentData.statistiques.totalCorrigees;
-                    detailsElement.textContent = \`\${total} vulnerabilité(s) active(s), \${corrigees} corrigée(s)\`;
-                }
-            }
-            
-            function updateStatistics() {
-                const stats = currentData.statistiques.distribution;
-                
-                document.getElementById('stat-critique').textContent = stats.CRITIQUE || 0;
-                document.getElementById('stat-haute').textContent = stats.HAUTE || 0;
-                document.getElementById('stat-moyenne').textContent = stats.MOYENNE || 0;
-                document.getElementById('stat-basse').textContent = stats.BASSE || 0;
-            }
-
-
-            function updateVulnerabilitiesList() {
-                const listElement = document.getElementById('vulnerabilities-list');
-                if (!listElement || !currentData.vulnerabilitesActives) return;
-                
-                // Appliquer les filtres par onglet
-                const vueTriage = currentTriageView;
-                let baseVulns = [...currentData.vulnerabilitesActives];
-                if (vueTriage === 'corrigees') {
-                    baseVulns = [...(currentData.vulnerabilitesCorrigees || [])];
-                } else if (vueTriage === 'faux_positifs') {
-                    baseVulns = baseVulns.filter(v => Boolean(currentData.triage?.parHash?.[v.hashDetection]?.fauxPositif));
-                } else if (vueTriage === 'ignorees') {
-                    baseVulns = baseVulns.filter(v => currentData.triage?.parHash?.[v.hashDetection]?.statut === 'acceptee');
-                } else {
-                    // 'actives' : exclure ignorées (acceptee) et faux positifs
-                    baseVulns = baseVulns.filter(v => {
-                        const t = currentData.triage?.parHash?.[v.hashDetection];
-                        return !t?.fauxPositif && t?.statut !== 'acceptee';
-                    });
-                }
-
-                let filteredVulns = [...baseVulns];
-                const severityFilter = document.getElementById('filter-severite').value;
-                const searchFilter = document.getElementById('filter-search').value.toLowerCase();
-
-                if (severityFilter !== 'all') {
-                    filteredVulns = filteredVulns.filter(v => v.severite === severityFilter);
-                }
-
-                if (searchFilter) {
-                    filteredVulns = filteredVulns.filter(v =>
-                        v.nom.toLowerCase().includes(searchFilter) ||
-                        v.message.toLowerCase().includes(searchFilter) ||
-                        v.fichier.toLowerCase().includes(searchFilter)
-                    );
-                }
-                
-                // Pagination
-                const totalPages = Math.ceil(filteredVulns.length / itemsPerPage);
-                if (totalPages === 0) {
-                    currentPage = 1;
-                } else if (currentPage > totalPages) {
-                    currentPage = totalPages;
-                } else if (currentPage < 1) {
-                    currentPage = 1;
-                }
-                const startIndex = (currentPage - 1) * itemsPerPage;
-                const endIndex = startIndex + itemsPerPage;
-                const pageVulns = filteredVulns.slice(startIndex, endIndex);
-                
-                // Generer le HTML
-                if (pageVulns.length === 0) {
-                    listElement.innerHTML = '<div class="loading">Aucune vulnérabilité trouvée</div>';
-                } else {
-                    listElement.innerHTML = pageVulns.map(vuln => createVulnerabilityItem(vuln)).join('');
-                }
-                
-                // Mettre a jour la pagination
-                updatePagination(filteredVulns.length, totalPages);
-            }
-            
-            function createVulnerabilityItem(vuln) {
-                const severityClass = 'severity-' + vuln.severite.toLowerCase();
-                const severityText = {
-                    'CRITIQUE': 'Critique',
-                    'HAUTE': 'Haute',
-                    'MOYENNE': 'Moyenne',
-                    'BASSE': 'Basse'
-                }[vuln.severite] || vuln.severite;
-                const safeNom = escapeHtml(vuln.nom);
-                const safeMessage = escapeHtml(vuln.message);
-                const safeFichier = escapeHtml(vuln.fichier);
-                const safeId = escapeHtml(vuln.id);
-
-                const triage = currentData.triage?.parHash?.[vuln.hashDetection] || {
-                    statut: 'a_revoir',
-                    fauxPositif: false,
-                    sla: { enRetard: false, echeance: new Date().toISOString() }
-                };
-                const estFauxPositif = Boolean(triage.fauxPositif);
-
-                // En-tête commun — data-file/data-line pour éviter l'échappement des chemins Windows
-                const header = [
-                    '<div class="vulnerability-item ' + vuln.severite.toLowerCase() + '"',
-                    ' data-file="' + safeFichier + '" data-line="' + vuln.ligne + '"',
-                    ' onclick="navigateToVulnerability(this.dataset.file, this.dataset.line)">',
-                    '  <div class="vulnerability-header">',
-                    '    <div class="vulnerability-title">' + safeNom + '</div>',
-                    '    <span class="vulnerability-severity ' + severityClass + '">' + severityText + '</span>',
-                    '  </div>',
-                    '  <div class="vulnerability-details">' + safeMessage + '</div>',
-                    '  <div class="vulnerability-file">' + safeFichier + ':' + vuln.ligne + '</div>',
-                ].join('');
-
-                // Section Corrigées : statique, aucun contrôle
-                if (currentTriageView === 'corrigees') {
-                    return header + '  <div class="vulnerability-triage"><span style="color:var(--color-low);font-weight:600;">✔ Corrigée</span></div></div>';
-                }
-
-                // Section Ignorées : badge + bouton retour
-                if (currentTriageView === 'ignorees') {
-                    return [
-                        header,
-                        '  <div class="vulnerability-triage">',
-                        '    <span style="color:var(--color-medium);font-weight:600;">⊘ Ignorée</span>',
-                        '  </div>',
-                        '  <div class="vulnerability-actions">',
-                        '    <button class="btn btn-secondary btn-sm" onclick="event.stopPropagation(); restoreFromIgnored(\\'' + safeId + '\\')">Remettre dans Actives</button>',
-                        '  </div>',
-                        '</div>'
-                    ].join('');
-                }
-
-                // Section Faux positifs : badge + bouton retour
-                if (currentTriageView === 'faux_positifs') {
-                    return [
-                        header,
-                        '  <div class="vulnerability-triage">',
-                        '    <span style="color:var(--color-high);font-weight:600;">⊘ Faux positif</span>',
-                        '  </div>',
-                        '  <div class="vulnerability-actions">',
-                        '    <button class="btn btn-secondary btn-sm" onclick="event.stopPropagation(); toggleFalsePositive(\\'' + safeId + '\\', false)">Retirer des faux positifs</button>',
-                        '  </div>',
-                        '</div>'
-                    ].join('');
-                }
-
-                // Section Actives : case faux positif + corriger + ignorer
-                return [
-                    header,
-                    '  <div class="vulnerability-triage">',
-                    '    <label onclick="event.stopPropagation();">',
-                    '      <input type="checkbox"' + (estFauxPositif ? ' checked' : '') + ' onchange="toggleFalsePositive(\\'' + safeId + '\\', this.checked)">',
-                    '      Faux positif',
-                    '    </label>',
-                    '  </div>',
-                    '  <div class="vulnerability-actions">',
-                    '    <button class="btn btn-primary btn-sm" onclick="event.stopPropagation(); fixVulnerability(\\'' + safeId + '\\')">Corriger</button>',
-                    '    <button class="btn btn-secondary btn-sm" onclick="event.stopPropagation(); ignoreVulnerability(\\'' + safeId + '\\')">Ignorer</button>',
-                    '  </div>',
-                    '</div>'
-                ].join('');
-            }
-
-            
-            function updatePagination(totalItems, totalPages) {
-                const paginationElement = document.getElementById('pagination');
-                if (!paginationElement) return;
-                
-                if (totalPages <= 1) {
-                    paginationElement.innerHTML = '';
-                    return;
-                }
-                
-                let html = '';
-                
-                // Bouton precedent
-                html += \`<button class="page-btn" \${currentPage === 1 ? 'disabled' : ''} 
-                         onclick="changePage(\${currentPage - 1})">&laquo; Precedent</button>\`;
-                
-                // Pages
-                const startPage = Math.max(1, currentPage - 2);
-                const endPage = Math.min(totalPages, currentPage + 2);
-                
-                for (let i = startPage; i <= endPage; i++) {
-                    html += \`<button class="page-btn \${i === currentPage ? 'active' : ''}" 
-                             onclick="changePage(\${i})">\${i}</button>\`;
-                }
-                
-                // Bouton suivant
-                html += \`<button class="page-btn" \${currentPage === totalPages ? 'disabled' : ''} 
-                         onclick="changePage(\${currentPage + 1})">Suivant &raquo;</button>\`;
-                
-                paginationElement.innerHTML = html;
-            }
-            
-            function updateCharts() {
-                // Implmentation simplifiee des graphiques
-                // Dans une version complete, on utiliserait Chart.js
-                const chartsSection = document.getElementById('charts-section');
-                if (chartsSection) {
-                    chartsSection.style.display = 'grid';
-                }
-            }
-
-            function setTriageView(view) {
-                currentTriageView = view;
-                document.querySelectorAll('.triage-tab').forEach((tab) => {
-                    tab.classList.toggle('active', tab.dataset.view === view);
-                });
-            }
-
-            function applyUIPreferencesFromData() {
-                const prefs = currentData?.preferencesUI;
-                if (!prefs) { return; }
-                const severite = document.getElementById('filter-severite');
-                const recherche = document.getElementById('filter-search');
-                if (severite && ['all', 'CRITIQUE', 'HAUTE', 'MOYENNE', 'BASSE'].includes(prefs.severite)) {
-                    severite.value = prefs.severite;
-                }
-                if (recherche && typeof prefs.recherche === 'string') {
-                    recherche.value = prefs.recherche;
-                }
-                const vue = ['actives', 'faux_positifs', 'ignorees', 'corrigees'].includes(prefs.vueTriage)
-                    ? prefs.vueTriage
-                    : 'actives';
-                setTriageView(vue);
-            }
-
-            function saveUIPreferences() {
-                vscode.postMessage({
-                    type: 'sauvegarder-preferences-ui',
-                    vueTriage: currentTriageView,
-                    severite: document.getElementById('filter-severite').value,
-                    categorie: 'all',
-                    recherche: document.getElementById('filter-search').value
-                });
-            }
-            
-            function filterVulnerabilities() {
-                currentPage = 1;
-                saveUIPreferences();
-                updateVulnerabilitiesList();
-            }
-            
-            function changePage(page) {
-                currentPage = page;
-                updateVulnerabilitiesList();
-                window.scrollTo({ top: 0, behavior: 'smooth' });
-            }
-            
-            function navigateToVulnerability(file, line) {
-                vscode.postMessage({
-                    type: 'naviguer-vers',
-                    fichier: file,
-                    ligne: line
-                });
-            }
-            
-            function fixVulnerability(id) {
-                vscode.postMessage({
-                    type: 'corriger-vulnerabilite',
-                    id: id
-                });
-            }
-            
-            function ignoreVulnerability(id) {
-                // Déplace la vulnérabilité dans l'onglet Ignorées (statut = acceptee)
-                vscode.postMessage({ type: 'changer-statut', id: id, statut: 'acceptee' });
-            }
-
-            function restoreFromIgnored(id) {
-                // Remet la vulnérabilité dans Actives
-                vscode.postMessage({ type: 'changer-statut', id: id, statut: 'a_revoir' });
-            }
-
-            function changeVulnerabilityStatus(id, statut) {
-                vscode.postMessage({
-                    type: 'changer-statut',
-                    id: id,
-                    statut: statut
-                });
-            }
-
-            function toggleFalsePositive(id, valeur) {
-                vscode.postMessage({
-                    type: 'toggle-faux-positif',
-                    id: id,
-                    valeur: valeur
-                });
-            }
-
-            function updateEvolution() {
-                const evol = currentData.statistiques && currentData.statistiques.evolution;
-                if (!evol) return;
-                const jour = document.getElementById('evol-jour');
-                const semaine = document.getElementById('evol-semaine');
-                const mois = document.getElementById('evol-mois');
-                if (jour) jour.textContent = evol.jour || 0;
-                if (semaine) semaine.textContent = evol.semaine || 0;
-                if (mois) mois.textContent = evol.mois || 0;
-            }
-
-            function updateTriageSummary() {
-                const triage = currentData.triage;
-                const compteurs = triage && triage.compteurs;
-                const el = (id) => document.getElementById(id);
-                if (compteurs) {
-                    if (el('triage-a-revoir')) el('triage-a-revoir').textContent = compteurs.aRevoir || 0;
-                    if (el('triage-acceptees')) el('triage-acceptees').textContent = compteurs.acceptees || 0;
-                    if (el('triage-faux-positifs')) el('triage-faux-positifs').textContent = compteurs.fauxPositifs || 0;
-                }
-                const totalCorrigees = currentData.statistiques && currentData.statistiques.totalCorrigees;
-                if (el('triage-corrigees')) el('triage-corrigees').textContent = totalCorrigees || 0;
-            }
-
-            function updateRecommendations() {
-                const reco = currentData.recommendations;
-                if (!reco) return;
-                const badge = document.getElementById('reco-score-badge');
-                if (badge) {
-                    const score = currentData.scoreGlobal;
-                    badge.textContent = score + '/100';
-                    badge.style.background = score >= 80 ? 'rgba(32,138,94,0.15)' : score >= 60 ? 'rgba(230,180,0,0.15)' : score >= 40 ? 'rgba(220,100,0,0.15)' : 'rgba(210,50,50,0.15)';
-                    badge.style.color = score >= 80 ? 'var(--color-safe)' : score >= 60 ? 'var(--color-low)' : score >= 40 ? 'var(--color-medium)' : 'var(--color-critical)';
-                }
-                const renderList = (listId, items) => {
-                    const ul = document.getElementById(listId);
-                    if (!ul) return;
-                    if (!items || items.length === 0) {
-                        ul.innerHTML = '<div class="reco-empty">Aucune recommandation.</div>';
-                        return;
-                    }
-                    ul.innerHTML = items.map(text => \`<li><span class="reco-icon">▸</span><span>\${escapeHtml(text)}</span></li>\`).join('');
-                };
-                renderList('reco-immediates', reco.immediates);
-                renderList('reco-longterm', reco.aTerme);
-            }
-
-            function updateHistorique() {
-                const historique = currentData.historique;
-                const list = document.getElementById('historique-list');
-                const count = document.getElementById('historique-count');
-                if (!list) return;
-                if (!historique || historique.length === 0) {
-                    list.innerHTML = '<div class="historique-empty">Aucune action enregistrée.</div>';
-                    if (count) count.textContent = '0 événement(s)';
-                    return;
-                }
-                if (count) count.textContent = historique.length + ' événement(s)';
-
-                const actionMeta = {
-                    'correction_appliquee':  { icon: '✔', label: 'Correction appliquée (dashboard)' },
-                    'correction_externe':    { icon: '✔', label: 'Correction appliquée (éditeur)' },
-                    'correction_fichier':    { icon: '✔', label: 'Correction détectée dans le fichier' },
-                    'correction_echec':      { icon: '✗', label: 'Échec de correction' },
-                    'triage_statut':         { icon: '↻', label: 'Statut modifié' },
-                    'triage_faux_positif':   { icon: '⊘', label: 'Faux positif' },
-                    'analyse_complete':      { icon: '🔍', label: 'Analyse complète' },
-                };
-
-                const statutLabel = { 'acceptee': 'Ignorée', 'a_revoir': 'Active', 'corrigee': 'Corrigée' };
-                list.innerHTML = historique.slice(0, 50).map(item => {
-                    // Pour "Ignorer" : triage_statut avec statut=acceptee → label spécifique
-                    let meta = actionMeta[item.action] || { icon: '•', label: escapeHtml(item.action) };
-                    if (item.action === 'triage_statut' && item.details?.statut === 'acceptee') {
-                        meta = { icon: '⊘', label: 'Vulnérabilité ignorée' };
-                    } else if (item.action === 'triage_statut' && item.details?.statut === 'a_revoir') {
-                        meta = { icon: '↺', label: 'Remise dans Actives' };
-                    }
-                    const d = new Date(item.date);
-                    const dateStr = d.toLocaleDateString('fr-FR', { day: '2-digit', month: '2-digit' })
-                        + ' ' + d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
-                    const det = item.details;
-                    let detailStr = '';
-                    if (det) {
-                        if (det.nom) { detailStr = escapeHtml(det.nom); }
-                        if (det.fichier) { detailStr += (detailStr ? ' — ' : '') + escapeHtml(det.fichier.split(/[\\/]/).pop() || det.fichier) + (det.ligne ? ':' + det.ligne : ''); }
-                        if (det.statut) { detailStr += (detailStr ? ' → ' : '') + (statutLabel[det.statut] || escapeHtml(det.statut)); }
-                        if (det.raison) { detailStr += (detailStr ? ' : ' : '') + escapeHtml(det.raison); }
-                    }
-                    return \`<div class="historique-item">
-                        <span class="historique-icon">\${meta.icon}</span>
-                        <div style="flex:1;min-width:0;">
-                            <div class="historique-action">\${meta.label}</div>
-                            \${detailStr ? '<div class="historique-details">' + detailStr + '</div>' : ''}
-                        </div>
-                        <span class="historique-date">\${dateStr}</span>
-                    </div>\`;
-                }).join('');
-            }
-
-            function escapeHtml(value) {
-                return String(value)
-                    .replaceAll('&', '&amp;')
-                    .replaceAll('<', '&lt;')
-                    .replaceAll('>', '&gt;')
-                    .replaceAll('"', '&quot;')
-                    .replaceAll("'", '&#39;');
-            }
-
-            function showModal(modalId) {
-                const modal = document.getElementById(modalId);
-                if (modal) {
-                    modal.style.display = 'flex';
-                }
-            }
-            
-            function hideModal(modalId) {
-                const modal = document.getElementById(modalId);
-                if (modal) {
-                    modal.style.display = 'none';
-                }
-            }
-            
-            function showMessage(content, severity = 'info') {
-                console.warn('[Sentinel]', severity, content);
-            }
-        `;
+    private obtenirHTML(webview: vscode.Webview, media: vscode.Uri): string {
+        const nonce = crypto.randomBytes(16).toString('base64');
+        const uri = (fichier: string): vscode.Uri => webview.asWebviewUri(vscode.Uri.joinPath(media, fichier));
+
+        return `<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource}; script-src 'nonce-${nonce}'">
+    <link rel="stylesheet" href="${uri('panneau.css')}">
+    <title>Tableau de bord Sentinel</title>
+</head>
+<body>
+    <header>
+        <div class="score" title="Score de sécurité, calculé sur les problèmes à traiter"><span id="score">–</span><small> /100</small></div>
+        <div class="verdict" role="status"><h1 id="titre">Chargement…</h1><p id="resume"></p></div>
+        <div class="boutons">
+            <button class="principal" id="analyser" data-action="analyser">Analyser</button>
+            <button class="secondaire" id="corriger-tout" data-action="corriger-tout" disabled>Tout corriger</button>
+            <button class="secondaire" data-action="exporter">Exporter</button>
+        </div>
+    </header>
+    <div class="severites" id="severites" role="group" aria-label="Filtrer par sévérité"></div>
+    <div class="barre">
+        <div class="onglets" id="onglets" role="group" aria-label="État des problèmes"></div>
+        <input type="search" id="recherche" placeholder="Rechercher" aria-label="Rechercher un problème">
+    </div>
+    <main id="liste"></main>
+    <section class="annexe">
+        <details><summary>Conseils</summary><ul id="conseils"></ul></details>
+        <details><summary>Historique</summary><ul id="historique"></ul></details>
+    </section>
+    <footer>Sentinel, développé par DOSSEH Crédel et TOGBEDJI Jude</footer>
+    <script nonce="${nonce}" src="${uri('panneau.js')}"></script>
+</body>
+</html>`;
     }
 
     /**
      * Envoie les donnees au webview
      */
     private envoyerDonneesAuWebview(): void {
-        if (!this.panneau) {
-            return;
+        const chemins: Record<string, string> = {};
+        for (const { fichier } of [...this.donnees.vulnerabilitesActives, ...this.donnees.vulnerabilitesCorrigees]) {
+            const uri = this.convertirCheminEnUri(fichier);
+            chemins[fichier] = uri ? vscode.workspace.asRelativePath(uri) : fichier;
         }
-
-        this.panneau.webview.postMessage({
-            type: 'update-data',
-            data: this.donnees
-        });
+        for (const webview of this.webviews) {
+            void webview.postMessage({ type: 'update-data', data: { ...this.donnees, chemins, analysee: this.analyseInitialeTerminee } });
+        }
     }
 
     /**
      * Configure les messages du webview
      */
-    private configurerMessages(): void {
-        if (!this.panneau) {
-            return;
-        }
-
-        this.panneau.webview.onDidReceiveMessage(
+    private configurerMessages(webview: vscode.Webview): void {
+        webview.onDidReceiveMessage(
             async (message) => {
                 switch (message.type) {
                     case 'request-data':
@@ -2329,17 +657,21 @@ export class PanneauSecurite {
                         break;
                         
                     case 'rafraichir':
-                        if (this.onRafraichirCallback) {
-                            this.onRafraichirCallback().catch((e) =>
-                                console.error('Sentinel: erreur rafraîchissement:', e)
-                            );
-                        } else {
-                            this.rafraichir();
+                        try {
+                            await this.onRafraichirCallback?.();
+                        } catch (e) {
+                            console.error('Sentinel: erreur rafraîchissement:', e);
                         }
+                        this.rafraichir();
+                        void webview.postMessage({ type: 'analyse-terminee' });
                         break;
-                        
+
+                    case 'corriger-tout':
+                        await this.appliquerToutesCorrections(message.fichier);
+                        break;
+
                     case 'exporter':
-                        await this.exporter(message.format);
+                        await this.exporter();
                         break;
                         
                     case 'corriger-vulnerabilite': {
@@ -2480,6 +812,9 @@ export class PanneauSecurite {
      * Genere un rapport HTML
      */
     private genererRapportHTML(): string {
+        // Le rapport contient du code et des chemins analysés : tout échapper
+        const e = (texte: unknown): string => String(texte ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+        const aTraiter = this.donnees.vulnerabilitesActives.filter((v) => this.estATraiter(this.etatsTriageParHash.get(v.hashDetection)));
         const date = new Date().toLocaleDateString('fr-FR');
         
         return `
@@ -2505,7 +840,7 @@ export class PanneauSecurite {
             <body>
                 <div class="header">
                     <h1>Rapport de Sécurité Sentinel</h1>
-                    <p>Génerer le ${date}</p>
+                    <p>Généré le ${date}</p>
                     <p>Développé par DOSSEH Credel & TOGBEDJI Jude</p>
                 </div>
                 
@@ -2533,12 +868,12 @@ export class PanneauSecurite {
                 </div>
                 
                 <h2>Vulnérabilités Actives (${this.donnees.statistiques.totalActives})</h2>
-                ${this.donnees.vulnerabilitesActives.map(v => `
+                ${aTraiter.map(v => `
                     <div class="vulnerability">
-                        <h3>${v.nom} - ${v.severite}</h3>
-                        <p><strong>Fichier:</strong> ${v.fichier}:${v.ligne}</p>
-                        <p><strong>Description:</strong> ${v.message}</p>
-                        ${v.correction ? `<p><strong>Correction:</strong> ${v.correction.description}</p>` : ''}
+                        <h3>${e(v.nom)} - ${e(v.severite)}</h3>
+                        <p><strong>Fichier:</strong> ${e(v.fichier)}:${v.ligne}</p>
+                        <p><strong>Description:</strong> ${e(v.message)}</p>
+                        ${v.correction ? `<p><strong>Correction:</strong> ${e(v.correction.description)}</p>` : ''}
                     </div>
                 `).join('')}
                 
@@ -2556,16 +891,18 @@ export class PanneauSecurite {
      */
     private genererRapportCSV(): string {
         const lignes: string[] = [];
-        
-        // En-tte
+        // Une cellule commençant par = + - @ serait exécutée comme formule par un tableur
+        const cellule = (texte: unknown): string =>
+            `"${String(texte ?? '').replace(/^(?=[=+\-@\t\r])/, "'").replace(/"/g, '""')}"`;
+
         lignes.push('Nom,Severite,Categorie,Fichier,Ligne,Message,Correction');
         
         // Donnes
         for (const vuln of this.donnees.vulnerabilitesActives) {
-            const correction = vuln.correction ? vuln.correction.description.replace(/,/g, ';') : '';
-            lignes.push(
-                `"${vuln.nom}",${vuln.severite},${vuln.categorie},"${vuln.fichier}",${vuln.ligne},"${vuln.message}","${correction}"`
-            );
+            if (!this.estATraiter(this.etatsTriageParHash.get(vuln.hashDetection))) { continue; }
+            lignes.push([
+                vuln.nom, vuln.severite, vuln.categorie, vuln.fichier, vuln.ligne, vuln.message, vuln.correction?.description
+            ].map(cellule).join(','));
         }
         
         return lignes.join('\n');
@@ -2611,18 +948,6 @@ export class PanneauSecurite {
                 this.mettreAJourEtatTriage(vuln.hashDetection, { statut: 'corrigee' });
             }
         }
-    }
-
-    private grouperVulnerabilitesParFichier(vulnerabilites: Vulnerabilite[]): Map<string, Vulnerabilite[]> {
-        const groupes = new Map<string, Vulnerabilite[]>();
-
-        for (const vuln of vulnerabilites) {
-            const groupe = groupes.get(vuln.fichier) || [];
-            groupe.push(vuln);
-            groupes.set(vuln.fichier, groupe);
-        }
-
-        return groupes;
     }
 
     private convertirCheminEnUri(fichier: string): vscode.Uri | null {
@@ -2816,22 +1141,6 @@ export class PanneauSecurite {
         }
 
         return { parHash, compteurs };
-    }
-
-    /**
-     * Affiche la liste des corrections
-     */
-    private afficherListeCorrections(vulnerabilites: Vulnerabilite[]): void {
-        const items = vulnerabilites.map(v => ({
-            label: `${v.severite}: ${v.nom}`,
-            description: v.fichier,
-            detail: v.message,
-            vulnerabilite: v
-        }));
-        
-        vscode.window.showQuickPick(items, {
-            placeHolder: 'Sélectionnez une vulnérabilité pour voir les details'
-        });
     }
 
     /**

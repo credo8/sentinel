@@ -9,6 +9,7 @@ import {
     RessourceApprentissage 
 } from '../types/Vulnerabilite';
 import { NoeudAvecContexte } from '../analyseur/ParseurAST';
+import { moteurTaintInterFonctions } from '../analyseur/MoteurTaintInterFonctions';
 import { ContexteAnalyse } from '../types/Vulnerabilite';
 
 /**
@@ -300,7 +301,7 @@ export class RegleXSS implements RegleSecurite {
             proprieteDangereuse.nom
         );
 
-        const estValeurDynamique = this.estValeurDynamiqueDOM(assignation.right);
+        const estValeurDynamique = this.estValeurDynamiqueDOM(assignation.right, contexteNoeud);
         const proprieteTresDangereuse = ['innerHTML', 'outerHTML', 'insertAdjacentHTML'].includes(proprieteDangereuse.nom);
 
         if (!valeurEstDangereuse && !(proprieteTresDangereuse && estValeurDynamique)) {
@@ -775,6 +776,11 @@ export class RegleXSS implements RegleSecurite {
         contexteAnalyse: ContexteAnalyse,
         contextePropriete: string
     ): boolean {
+        // Appel à une fonction du projet qui renvoie une entrée utilisateur : getId(req)
+        if (moteurTaintInterFonctions.appelRetourneEntree(valeur, contexteNoeud)) {
+            return true;
+        }
+
         // Identifiers (variables)
         if (t.isIdentifier(valeur)) {
             return this.variableEstDangereuseXSS(valeur.name, contexteNoeud, contexteAnalyse);
@@ -880,12 +886,19 @@ export class RegleXSS implements RegleSecurite {
     /**
      * Valeur dynamique potentiellement controllable dans un sink DOM
      */
-    private estValeurDynamiqueDOM(valeur: t.Node): boolean {
+    private estValeurDynamiqueDOM(valeur: t.Node, contexteNoeud: NoeudAvecContexte): boolean {
         if (t.isStringLiteral(valeur) || t.isNumericLiteral(valeur) || t.isBooleanLiteral(valeur) || t.isNullLiteral(valeur)) {
             return false;
         }
 
-        if (t.isIdentifier(valeur) || t.isMemberExpression(valeur)) {
+        if (t.isIdentifier(valeur)) {
+            // Variable jamais réassignée et initialisée par un littéral : pas dynamique
+            const liaison = contexteNoeud.chemin?.scope.getBinding(valeur.name);
+            const declaration = liaison?.path.node;
+            return !(liaison?.constant && t.isVariableDeclarator(declaration) && t.isStringLiteral(declaration.init));
+        }
+
+        if (t.isMemberExpression(valeur)) {
             return true;
         }
 

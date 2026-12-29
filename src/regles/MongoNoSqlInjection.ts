@@ -9,6 +9,7 @@ import {
     RessourceApprentissage
 } from '../types/Vulnerabilite';
 import { NoeudAvecContexte } from '../analyseur/ParseurAST';
+import { moteurTaintInterFonctions } from '../analyseur/MoteurTaintInterFonctions';
 import { ContexteAnalyse } from '../types/Vulnerabilite';
 
 /**
@@ -182,6 +183,12 @@ export class RegleMongoNoSqlInjection implements RegleSecurite {
 
         const sink = this.indexSinks.get(nomCourt);
         if (!sink) { return vulnerabilites; }
+
+        // createHash(…).update(x) : update() de node:crypto, pas d'une collection
+        const objet = t.isMemberExpression(appel.callee) ? appel.callee.object : null;
+        if (t.isCallExpression(objet) && /^create(Hash|Hmac|Sign|Verify|(De)?[Cc]ipher(iv)?)$/.test(this.obtenirNomMethodeCourt(objet.callee))) {
+            return vulnerabilites;
+        }
 
         const nbArgs = appel.arguments.length;
         if (nbArgs === 0) { return vulnerabilites; }
@@ -369,6 +376,11 @@ export class RegleMongoNoSqlInjection implements RegleSecurite {
         contexteNoeud: NoeudAvecContexte,
         contexteAnalyse: ContexteAnalyse
     ): boolean {
+        // Appel à une fonction du projet qui renvoie une entrée utilisateur : getId(req)
+        if (moteurTaintInterFonctions.appelRetourneEntree(noeud, contexteNoeud)) {
+            return true;
+        }
+
         // Accès membre : req.body, req.query.username, req.params.id
         if (t.isMemberExpression(noeud)) {
             const nom = this.obtenirNomCompletMembre(noeud);

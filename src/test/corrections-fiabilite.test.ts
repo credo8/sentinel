@@ -55,38 +55,40 @@ async function supprimerDossierTemporaire(dossier: string): Promise<void> {
 suite('Corrections Fiabilite', function () {
     this.timeout(20000);
 
-    test('accepte une correction XSS coherente', async () => {
+    test('refuse de corriger si le code a change depuis la detection', async () => {
         const fournisseur = new FournisseurActionsCode();
-        const document = await ouvrirDocumentJS('element.innerHTML = userInput;');
-        const vuln = creerVuln(document, 'xss', 1, 'element.innerHTML = userInput;');
-        const correction: Correction = {
-            description: 'Remplacer par textContent',
-            code: 'element.textContent = userInput;',
-            type: 'remplacement'
-        };
+        const document = await ouvrirDocumentJS("const apiKey = 'valeur-secrete-123456';");
+        const vuln = creerVuln(document, 'secrets-hardcodes', 1, 'const apiKey');
+        vuln.codeVulnerable = "const autreChose = 'ancien';";
 
-        const plage = (fournisseur as any).calculerPlageCorrection(document, vuln);
-        const validation = (fournisseur as any).validerCorrectionApplicable(document, plage, vuln, correction);
-
-        assert.strictEqual(validation.valide, true);
+        assert.strictEqual(await fournisseur.appliquerCorrection(document, vuln, undefined, { sansConfirmation: true }), false);
+        assert.strictEqual(document.getText(), "const apiKey = 'valeur-secrete-123456';");
         fournisseur.dispose();
     });
 
-    test('refuse une correction secrets hardcodes sans process.env', async () => {
+    test('Tout corriger cumule les corrections sans decaler ni redeclarer', async () => {
         const fournisseur = new FournisseurActionsCode();
-        const document = await ouvrirDocumentJS("const apiKey = 'sk_live_123456';");
-        const vuln = creerVuln(document, 'secrets-hardcodes', 1, "const apiKey = 'sk_live_123456';");
-        const correctionInvalide: Correction = {
-            description: 'Mauvaise correction',
-            code: "const apiKey = 'safe';",
-            type: 'remplacement'
-        };
+        const document = await ouvrirDocumentJS([
+            'async function f(req) {',
+            '  const cle = "valeur-secrete-123456";',
+            '  await fetch(req.query.a);',
+            '  await fetch(req.query.b);',
+            '}'
+        ].join('\n'));
+        const vulns = [['secrets-hardcodes', 2], ['ssrf', 3], ['ssrf', 4]].map(([regle, ligne]) => {
+            const vuln = creerVuln(document, regle as string, ligne as number, document.lineAt((ligne as number) - 1).text.trim());
+            vuln.correction = { description: 'c', code: 'c', type: 'remplacement' };
+            return vuln;
+        });
+        fournisseur.definirVulnerabilites(document.uri, vulns);
 
-        const plage = (fournisseur as any).calculerPlageCorrection(document, vuln);
-        const validation = (fournisseur as any).validerCorrectionApplicable(document, plage, vuln, correctionInvalide);
+        const resultat = await fournisseur.appliquerToutesCorrections(document, { sansConfirmation: true });
 
-        assert.strictEqual(validation.valide, false);
-        assert.ok((validation.raison || '').toLowerCase().includes('env'));
+        const code = document.getText();
+        assert.deepStrictEqual(resultat.erreurs, []);
+        assert.ok(code.includes('const cle = process.env.CLE;'), code);
+        assert.ok(code.includes('fetch(parsedUrl.toString()') && code.includes('fetch(parsedUrl2.toString()'), code);
+        assert.strictEqual(code.match(/const ALLOWED_HOSTS = /g)?.length, 1);
         fournisseur.dispose();
     });
 
@@ -107,20 +109,20 @@ suite('Corrections Fiabilite', function () {
         fournisseur.dispose();
     });
 
-    test('corrigerVulnerabilite refuse une correction SSRF incoherente', async () => {
+    test('corrigerVulnerabilite ne modifie rien sans correction SSRF fiable', async () => {
         const fournisseur = new FournisseurActionsCode();
-        const document = await ouvrirDocumentJS('request(req.query.url);');
-        const vuln = creerVuln(document, 'ssrf', 1, 'request(req.query.url);');
+        const document = await ouvrirDocumentJS('const charger = () => request(req.query.url);');
+        const vuln = creerVuln(document, 'ssrf', 1, 'const charger = () => request(req.query.url);');
         const correctionInvalide: Correction = {
             description: 'Mauvaise correction',
-            code: 'request(req.query.url);',
+            code: 'const charger = () => request(req.query.url);',
             type: 'remplacement'
         };
 
         const succes = await fournisseur.appliquerCorrection(document, vuln, correctionInvalide, { sansConfirmation: true });
 
         assert.strictEqual(succes, false);
-        assert.ok(document.getText().includes('request(req.query.url);'));
+        assert.ok(document.getText().includes('const charger = () => request(req.query.url);'));
         fournisseur.dispose();
     });
 
@@ -180,7 +182,7 @@ suite('Corrections Fiabilite', function () {
         const code = document.getText();
         assert.ok(code.includes('const STRIPE_API_KEY = process.env.STRIPE_API_KEY;'));
         assert.ok(code.includes("if (!STRIPE_API_KEY) {"));
-        assert.ok(code.includes("console.error('ERREUR: STRIPE_API_KEY non definie');"));
+        assert.ok(code.includes("throw new Error(\"STRIPE_API_KEY n'est pas définie dans l'environnement\");"));
         fournisseur.dispose();
     });
 
@@ -323,11 +325,16 @@ suite('Corrections Fiabilite', function () {
         const succes = await fournisseur.appliquerCorrection(document, vuln, correction, { sansConfirmation: true });
 
         assert.strictEqual(succes, true);
-        assert.ok(document.getText().includes("db.query('SELECT * FROM users WHERE id = ?', [userId],"));
+        assert.strictEqual(document.getText(), [
+            "const query = 'SELECT * FROM users WHERE id = ?';",
+            'db.query(query, [userId], (err, result) => {',
+            '  res.json(result);',
+            '});'
+        ].join('\n'));
         fournisseur.dispose();
     });
 
-    test('corrige SQLi Express avec validation userId et gestion d erreur', async () => {
+    test('ne touche pas une requete SQL deja parametree', async () => {
         const fournisseur = new FournisseurActionsCode();
         const contenu = [
             "app.get('/api/users/:id', (req, res) => {",
@@ -349,12 +356,8 @@ suite('Corrections Fiabilite', function () {
 
         const succes = await fournisseur.appliquerCorrection(document, vuln, correction, { sansConfirmation: true });
 
-        assert.strictEqual(succes, true);
-        const codeCorrige = document.getText();
-        assert.ok(codeCorrige.includes('const userId = parseInt(req.params.id, 10);'));
-        assert.ok(codeCorrige.includes("return res.status(400).json({ error: 'ID invalide' });"));
-        assert.ok(codeCorrige.includes("db.query('SELECT * FROM users WHERE id = ?', [userId], (err, result) => {"));
-        assert.ok(codeCorrige.includes("if (err) return res.status(500).json({ error: 'Erreur serveur' });"));
+        assert.strictEqual(succes, false);
+        assert.strictEqual(document.getText(), contenu);
         fournisseur.dispose();
     });
 
@@ -381,14 +384,15 @@ suite('Corrections Fiabilite', function () {
         const succes = await fournisseur.appliquerCorrection(document, vuln, correction, { sansConfirmation: true });
 
         assert.strictEqual(succes, true);
-        const codeCorrige = document.getText();
-        assert.ok(codeCorrige.includes("app.get('/api/users/:id', (req, res) => {"));
-        assert.ok(codeCorrige.includes('  const userId = parseInt(req.params.id, 10);'));
-        assert.ok(codeCorrige.includes("  if (isNaN(userId)) {"));
-        assert.ok(codeCorrige.includes("    return res.status(400).json({ error: 'ID invalide' });"));
-        assert.ok(codeCorrige.includes("  db.query('SELECT * FROM users WHERE id = ?', [userId], (err, result) => {"));
-        assert.ok(codeCorrige.includes("    if (err) return res.status(500).json({ error: 'Erreur serveur' });"));
-        assert.ok(!codeCorrige.includes('const userId = req.params.id;'));
+        assert.strictEqual(document.getText(), [
+            "app.get('/api/users/:id', (req, res) => {",
+            '  const userId = req.params.id;',
+            "  const query = 'SELECT * FROM users WHERE id = ?';",
+            '  db.query(query, [userId], (err, result) => {',
+            '    res.json(result);',
+            '  });',
+            '});'
+        ].join('\n'));
         fournisseur.dispose();
     });
 
@@ -406,7 +410,7 @@ suite('Corrections Fiabilite', function () {
         const succes = await fournisseur.appliquerCorrection(document, vuln, correction, { sansConfirmation: true });
 
         assert.strictEqual(succes, true);
-        assert.ok(document.getText().includes("require('path').join('/var/logs/', require('path').basename(String(logFile || '')))"));
+        assert.ok(document.getText().includes("'/var/logs/' + require('path').basename(String(logFile || ''))"));
         fournisseur.dispose();
     });
 

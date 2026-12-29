@@ -91,14 +91,7 @@ export class RegleCryptoFaible implements RegleSecurite {
     // ---------------------------------------------------------------------------
 
     /** Algorithmes de chiffrement symétrique considérés comme brisés ou dépréciés */
-    private algorithmesChiffrementFaibles = new Set([
-        'des', 'des-ede', 'des3', 'des-ede3',
-        'des-cbc', 'des-ecb', 'des-cfb', 'des-ofb',
-        'rc2', 'rc4', 'rc4-40',
-        'bf', 'blowfish',
-        'cast', 'cast5',
-        'idea'
-    ]);
+    private algorithmesChiffrementFaibles = /^(des3?|rc2|rc4|bf|blowfish|cast5?|idea)(-|$)/;
 
     /** Modes d'opération ECB — déterministe, jamais sécurisé */
     private patternsECB = [
@@ -213,7 +206,7 @@ export class RegleCryptoFaible implements RegleSecurite {
                 const estDeprecated = nomCourt === 'createCipher';
 
                 // Algorithme symétrique faible
-                if (this.algorithmesChiffrementFaibles.has(algoNorm)) {
+                if (this.algorithmesChiffrementFaibles.test(algoNorm)) {
                     vulnerabilites.push(this.construireVulnerabilite(
                         appel, 'chiffrement_symetrique_faible', contexteNoeud, contexteAnalyse,
                         `createCipher('${algo}') — algorithme de chiffrement ${algo.toUpperCase()} brisé ou déprécié`,

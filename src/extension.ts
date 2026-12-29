@@ -2,12 +2,12 @@ import * as vscode from 'vscode';
 import { AnalyseurPrincipal } from './analyseur/AnalyseurPrincipal';
 import { GestionnaireDiagnostics } from './interface/GestionnaireDiagnostics';
 import { FournisseurHover } from './interface/FournisseurHover';
-import { FournisseurActionsCode } from './correction/FournisseurActionsCode';
+import { FournisseurActionsCode, ResultatTransformation } from './correction/FournisseurActionsCode';
 import { PanneauSecurite } from './interface/PanneauSecurite';
 import { ClientSemgrep } from './integration/ClientSemgrep';
 import { GestionnaireRegles } from './analyseur/GestionnaireRegles';
 import { minimatch } from 'minimatch';
-import { Vulnerabilite } from './types/Vulnerabilite';
+import { filtrerIgnorees, Vulnerabilite } from './types/Vulnerabilite';
 
 let analyseurPrincipal: AnalyseurPrincipal | undefined;
 let gestionnaireDiagnostics: GestionnaireDiagnostics | undefined;
@@ -127,6 +127,7 @@ function enregistrerFournisseurs(context: vscode.ExtensionContext): void {
     ];
 
     context.subscriptions.push(
+        vscode.window.registerWebviewViewProvider('sentinel.panneauSecurite', panneauSecurite!),
         vscode.languages.registerHoverProvider(selector, fournisseurHover),
         vscode.languages.registerCodeActionsProvider(selector, fournisseurActionsCode, {
             providedCodeActionKinds: [vscode.CodeActionKind.QuickFix]
@@ -569,36 +570,52 @@ async function corrigerVulnerabilite(...args: any[]): Promise<boolean> {
             );
             return true;
         }
-        vscode.window.showWarningMessage('Correction refusée: patch non fiable pour ce contexte.');
         return false;
     } else {
         vscode.window.showWarningMessage('Aucune correction disponible');
         return false;
     }
 }
-async function ignorerVulnerabilite(vulnerabilite: any): Promise<void> {
-    const editeurActif = vscode.window.activeTextEditor;
-    if (!editeurActif) {
+async function ignorerVulnerabilite(...args: any[]): Promise<void> {
+    // L'action rapide passe (document, vulnérabilité), le survol et le panneau passent (vulnérabilité)
+    const vulnerabilite = args.find((a) => a?.idRegle);
+    if (!vulnerabilite) {
         return;
     }
 
-    const selection = await vscode.window.showQuickPick(
-        ['Ignorer cette occurrence', 'Ignorer cette règle dans ce fichier', 'Ignorer cette règle dans tout le projet'],
-        { placeHolder: 'Choisir comment ignorer cette vulnérabilité' }
-    );
-
+    const choix = ['Ignorer cette occurrence', 'Ignorer cette règle dans ce fichier', 'Ignorer cette règle dans tout le projet'];
+    const selection = await vscode.window.showQuickPick(choix, { placeHolder: 'Choisir comment ignorer cette vulnérabilité' });
     if (!selection) {
         return;
     }
+    if (selection === choix[2]) {
+        await desactiverRegle(vulnerabilite.idRegle);
+        return;
+    }
 
-    const commentaire = `// sentinel-ignore: ${vulnerabilite.id} - ${new Date().toLocaleDateString()}`;
-    const position = new vscode.Position(vulnerabilite.ligne - 1, 0);
+    // Depuis le tableau de bord, aucun éditeur n'est actif : partir du fichier de la vulnérabilité
+    const document = vulnerabilite.fichier
+        ? await vscode.workspace.openTextDocument(vscode.Uri.file(vulnerabilite.fichier))
+        : vscode.window.activeTextEditor?.document;
+    if (!document) {
+        return;
+    }
+
+    const date = new Date().toISOString().split('T')[0];
+    const ligne = selection === choix[0] ? Math.min(vulnerabilite.ligne, document.lineCount) - 1 : 0;
+    const texte = document.lineAt(ligne).text;
+    // Un shebang doit rester sur la première ligne
+    const position = new vscode.Position(ligne === 0 && texte.startsWith('#!') ? 1 : ligne, 0);
+    const commentaire = selection === choix[0]
+        ? `${texte.match(/^\s*/)![0]}// sentinel-ignore: ${vulnerabilite.idRegle} (${date})\n`
+        : `// sentinel-ignore-file: ${vulnerabilite.idRegle} (${date})\n`;
 
     const edit = new vscode.WorkspaceEdit();
-    edit.insert(editeurActif.document.uri, position, commentaire + '\n');
-
-    await vscode.workspace.applyEdit(edit);
-    vscode.window.showInformationMessage(`Vulnérabilité ignorée: ${vulnerabilite.nom}`);
+    edit.insert(document.uri, position, commentaire);
+    if (await vscode.workspace.applyEdit(edit)) {
+        await analyserDocument(document, { source: 'manual' });
+        vscode.window.showInformationMessage(`Vulnérabilité ignorée : ${vulnerabilite.nom}`);
+    }
 }
 
 async function exporterRapportSecurite(): Promise<void> {
@@ -667,8 +684,8 @@ function reinitialiserDiagnostics(): void {
 
 async function appliquerToutesCorrections(
     document?: vscode.TextDocument,
-    options?: { sansConfirmation?: boolean }
-): Promise<void> {
+    options?: { sansConfirmation?: boolean; silencieux?: boolean }
+): Promise<ResultatTransformation | undefined> {
     if (!fournisseurActionsCode) {
         vscode.window.showWarningMessage('Fournisseur de corrections non disponible');
         return;
@@ -680,8 +697,16 @@ async function appliquerToutesCorrections(
         return;
     }
 
-    await fournisseurActionsCode.appliquerToutesCorrections(cible, options);
+    await analyserDocument(cible, { source: 'manual' }); // corriger l'état actuel du fichier, pas une analyse périmée
+    const resultat = await fournisseurActionsCode.appliquerToutesCorrections(cible, options);
     await analyserDocument(cible, { source: 'manual' });
+    if (!options?.silencieux) {
+        vscode.window.showInformationMessage(
+            `Sentinel : ${resultat.corrigees} problème(s) corrigé(s)`
+            + (resultat.erreurs.length > 0 ? `, ${resultat.erreurs.length} à traiter à la main.` : '.')
+        );
+    }
+    return resultat;
 }
 
 async function desactiverRegle(idRegle: string): Promise<void> {
@@ -729,10 +754,10 @@ async function analyserDocumentComplet(
         }
     }
 
-    return deduplicerVulnerabilites([
+    return filtrerIgnorees(document.getText(), deduplicerVulnerabilites([
         ...resultatsLocaux.vulnerabilites,
         ...resultatsSemgrep
-    ]);
+    ]));
 }
 
 function deduplicerVulnerabilites(vulnerabilites: Vulnerabilite[]): Vulnerabilite[] {

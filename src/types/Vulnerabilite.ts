@@ -388,3 +388,24 @@ export interface RapportExport {
     }>;
 }
 
+/**
+ * Retire les vulnérabilités couvertes par un commentaire sentinel-ignore (même ligne ou
+ * commentaires juste au-dessus) ou sentinel-ignore-file (tout le fichier)
+ */
+export function filtrerIgnorees(contenu: string, vulnerabilites: Vulnerabilite[]): Vulnerabilite[] {
+    if (!contenu.includes('sentinel-ignore')) { return vulnerabilites; }
+    const lignes = contenu.split(/\r?\n/);
+    const regles = (texte: string, motCle: string): string | undefined =>
+        texte.match(new RegExp(`(?://|/\\*)\\s*${motCle}:\\s*([\\w./-]+)`))?.[1];
+    const fichier = new Set(lignes.map((l) => regles(l, 'sentinel-ignore-file')));
+
+    return vulnerabilites.filter((v) => {
+        if (fichier.has(v.idRegle)) { return false; }
+        for (let i = v.ligne - 1; i >= 0; i--) {
+            const texte = lignes[i] ?? '';
+            if (i < v.ligne - 1 && !/^\s*(\/\/|\/\*)/.test(texte)) { return true; }
+            if (regles(texte, 'sentinel-ignore') === v.idRegle) { return false; }
+        }
+        return true;
+    });
+}

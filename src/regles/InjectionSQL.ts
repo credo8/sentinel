@@ -11,6 +11,7 @@ import {
     RessourceApprentissage 
 } from '../types/Vulnerabilite';
 import { NoeudAvecContexte } from '../analyseur/ParseurAST';
+import { moteurTaintInterFonctions } from '../analyseur/MoteurTaintInterFonctions';
 import { ContexteAnalyse } from '../types/Vulnerabilite';
 
 /**
@@ -317,6 +318,11 @@ export class RegleInjectionSQL implements RegleSecurite {
      * Vérifie si une expression est dangereuse pour l'injection SQL
      */
     private expressionEstDangereuse(expression: t.Node, contexteNoeud: NoeudAvecContexte): boolean {
+        // Appel à une fonction du projet qui renvoie une entrée utilisateur : getId(req)
+        if (moteurTaintInterFonctions.appelRetourneEntree(expression, contexteNoeud)) {
+            return true;
+        }
+
         // Identifiers (variables)
         if (t.isIdentifier(expression)) {
             return this.variableEstDangereuse(expression.name, contexteNoeud);
@@ -384,6 +390,11 @@ export class RegleInjectionSQL implements RegleSecurite {
      * Vérifie si une valeur initiale est dangereuse
      */
     private valeurInitialeEstDangereuse(valeur: t.Node, contexteNoeud: NoeudAvecContexte): boolean {
+        // Appel à une fonction du projet qui renvoie une entrée utilisateur : getId(req)
+        if (moteurTaintInterFonctions.appelRetourneEntree(valeur, contexteNoeud)) {
+            return true;
+        }
+
         if (t.isTemplateLiteral(valeur)) {
             return this.templateContientExpressionsDangereuses(valeur, contexteNoeud);
         }

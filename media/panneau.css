@@ -1,0 +1,110 @@
+/* Uniquement les couleurs du thème VS Code : sombre, clair et contraste élevé suivent tout seuls */
+:root {
+    --critique: var(--vscode-charts-red);
+    --haute: var(--vscode-charts-orange);
+    --moyenne: var(--vscode-charts-yellow);
+    --basse: var(--vscode-charts-blue);
+    --bordure: var(--vscode-panel-border, var(--vscode-contrastBorder, transparent));
+    --discret: var(--vscode-descriptionForeground);
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+body {
+    margin: 0 auto;
+    padding: 16px;
+    max-width: 1000px;
+    color: var(--vscode-foreground);
+    font-family: var(--vscode-font-family);
+    font-size: var(--vscode-font-size);
+    line-height: 1.45;
+}
+
+h1, h2, p, ul { margin: 0; padding: 0; font-weight: normal; }
+ul { list-style: none; }
+
+button, select, input { font: inherit; color: inherit; }
+button { cursor: pointer; background: none; border: 1px solid transparent; border-radius: 3px; padding: 4px 10px; }
+button:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 1px; }
+
+.principal { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
+.principal:hover:enabled { background: var(--vscode-button-hoverBackground); }
+.secondaire { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); border-color: var(--vscode-button-border, var(--bordure)); }
+.secondaire:hover:enabled { background: var(--vscode-button-secondaryHoverBackground); }
+.lien { color: var(--vscode-textLink-foreground); padding: 4px 6px; }
+.lien:hover { text-decoration: underline; }
+
+/* En-tête : score, verdict, actions */
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px; margin-bottom: 16px; }
+.score { font-size: 2.6em; font-weight: 600; line-height: 1; font-variant-numeric: tabular-nums; }
+.score small { font-size: .4em; font-weight: normal; color: var(--discret); }
+.verdict { flex: 1 1 180px; }
+.verdict h1 { font-size: 1.15em; font-weight: 600; }
+.verdict p { color: var(--discret); }
+.boutons { display: flex; flex-wrap: wrap; gap: 6px; }
+
+/* Compteurs par sévérité, qui servent aussi de filtres */
+.severites { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 8px; margin-bottom: 16px; }
+.severites button {
+    display: flex; align-items: baseline; gap: 8px; padding: 8px 12px; text-align: left;
+    background: var(--vscode-editorWidget-background); border-color: var(--bordure);
+}
+.severites button:hover { background: var(--vscode-list-hoverBackground); }
+.severites button[aria-pressed="true"] { border-color: var(--vscode-focusBorder); }
+.severites b { font-size: 1.5em; line-height: 1; font-variant-numeric: tabular-nums; }
+
+.point { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--couleur); }
+.critique { --couleur: var(--critique); }
+.haute { --couleur: var(--haute); }
+.moyenne { --couleur: var(--moyenne); }
+.basse { --couleur: var(--basse); }
+
+/* Onglets et recherche */
+.barre { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; border-bottom: 1px solid var(--bordure); margin-bottom: 8px; }
+.onglets { display: flex; flex-wrap: wrap; flex: 1; }
+.onglets button { border: 0; border-radius: 0; border-bottom: 2px solid transparent; color: var(--discret); padding: 6px 10px; }
+.onglets button:hover { color: var(--vscode-foreground); }
+.onglets button[aria-pressed="true"] { color: var(--vscode-foreground); border-bottom-color: var(--vscode-focusBorder); }
+input[type="search"] {
+    flex: 0 1 220px; min-width: 120px; padding: 4px 8px; margin-bottom: 4px; border-radius: 3px;
+    color: var(--vscode-input-foreground); background: var(--vscode-input-background);
+    border: 1px solid var(--vscode-input-border, var(--bordure));
+}
+
+/* Problèmes groupés par fichier */
+.fichier { display: flex; align-items: center; gap: 8px; margin-top: 14px; }
+.fichier h2 { flex: 1; min-width: 0; font-size: 1em; font-weight: 600; overflow-wrap: anywhere; }
+.nombre {
+    border-radius: 10px; padding: 0 7px; font-size: .85em; font-variant-numeric: tabular-nums;
+    background: var(--vscode-badge-background); color: var(--vscode-badge-foreground);
+}
+.probleme { border-top: 1px solid var(--bordure); padding: 8px 0; }
+.aller { display: flex; align-items: baseline; gap: 8px; width: 100%; text-align: left; padding: 4px 6px; }
+.aller:hover { background: var(--vscode-list-hoverBackground); }
+.aller .texte { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.aller .nom { font-weight: 600; }
+.aller .message { display: block; color: var(--discret); }
+.aller .ligne { color: var(--discret); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.suite { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 4px 6px 0 23px; }
+.probleme details { padding: 4px 6px 0 23px; }
+
+summary { cursor: pointer; color: var(--vscode-textLink-foreground); width: fit-content; }
+.explication { max-width: 75ch; padding: 6px 0 2px; }
+.explication p + p { margin-top: 6px; }
+
+.vide { padding: 40px 16px; text-align: center; color: var(--discret); }
+.vide strong { display: block; color: var(--vscode-foreground); font-size: 1.1em; }
+
+section.annexe { border-top: 1px solid var(--bordure); margin-top: 20px; padding-top: 12px; display: grid; gap: 10px; }
+section.annexe li { padding: 4px 0; display: flex; gap: 10px; }
+section.annexe time { color: var(--discret); white-space: nowrap; }
+footer { margin-top: 20px; color: var(--discret); font-size: .9em; }
+
+/* Barre latérale étroite : la ligne passe sous le texte */
+@media (max-width: 420px) {
+    .aller { flex-wrap: wrap; }
+    .aller .texte { flex-basis: calc(100% - 20px); }
+    .aller .ligne { margin-left: 17px; }
+}

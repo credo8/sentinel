@@ -10,6 +10,7 @@ import {
     Vulnerabilite
 } from '../types/Vulnerabilite';
 import { NoeudAvecContexte } from '../analyseur/ParseurAST';
+import { moteurTaintInterFonctions } from '../analyseur/MoteurTaintInterFonctions';
 
 // ---------------------------------------------------------------------------
 // Types internes
@@ -272,6 +273,20 @@ export class RegleNextOpenRedirect implements RegleSecurite {
         const nomMethode = this.obtenirNomMethode(appel.callee);
         const nomObjet = this.obtenirNomObjet(appel.callee);
 
+        // redirect(url) / permanentRedirect(url) importés de next/navigation
+        if (t.isIdentifier(appel.callee) && /^(redirect|permanentRedirect)$/.test(nomMethode)) {
+            const importeDeNext = /from\s+['"]next\/navigation['"]/.test(contexteAnalyse.contenu);
+            if (importeDeNext && appel.arguments[0] && this.argumentEstURLDangereuse(appel.arguments[0], contexteNoeud, contexteAnalyse)) {
+                vulnerabilites.push(this.creerVulnerabiliteInterne(
+                    appel, 'api_route_res_redirect', contexteNoeud, contexteAnalyse,
+                    `${nomMethode}(urlUtilisateur) — l'URL de destination est contrôlée par l'utilisateur sans validation. ` +
+                    'Un attaquant peut rediriger les victimes vers un site de phishing.',
+                    'HAUTE', 7.4
+                ));
+            }
+            return vulnerabilites;
+        }
+
         if (nomMethode !== 'redirect') {
             return vulnerabilites;
         }
@@ -299,7 +314,7 @@ export class RegleNextOpenRedirect implements RegleSecurite {
                         appel,
                         avecCode ? 'api_route_res_redirect_avec_code' : 'api_route_res_redirect',
                         contexteNoeud, contexteAnalyse,
-                        `${nomObjet}.redirect(${avecCode ? appel.arguments[0] + ', ' : ''}urlUtilisateur) — ` +
+                        `${nomObjet}.redirect(${avecCode ? 'code, ' : ''}urlUtilisateur) — ` +
                         'l\'URL de destination est contrôlée par l\'utilisateur sans validation. ' +
                         'Un attaquant peut rediriger les victimes vers un site de phishing.',
                         'HAUTE', avecCode ? 7.8 : 7.4
@@ -571,6 +586,11 @@ export class RegleNextOpenRedirect implements RegleSecurite {
         contexteNoeud: NoeudAvecContexte,
         contexteAnalyse: ContexteAnalyse
     ): boolean {
+        // Appel à une fonction du projet qui renvoie une entrée utilisateur : getId(req)
+        if (moteurTaintInterFonctions.appelRetourneEntree(noeud, contexteNoeud)) {
+            return true;
+        }
+
         if (t.isIdentifier(noeud)) {
             return this.estVariableURLDangereuse(noeud.name, contexteNoeud, contexteAnalyse);
         }

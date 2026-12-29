@@ -10,6 +10,7 @@ import {
     Vulnerabilite
 } from '../types/Vulnerabilite';
 import { NoeudAvecContexte } from '../analyseur/ParseurAST';
+import { moteurTaintInterFonctions } from '../analyseur/MoteurTaintInterFonctions';
 
 // ---------------------------------------------------------------------------
 // Types internes
@@ -449,6 +450,11 @@ export class ReglePrismaRawUnsafe implements RegleSecurite {
         contexteNoeud: NoeudAvecContexte,
         contexteAnalyse: ContexteAnalyse
     ): boolean {
+        // Appel à une fonction du projet qui renvoie une entrée utilisateur : getId(req)
+        if (moteurTaintInterFonctions.appelRetourneEntree(expr, contexteNoeud)) {
+            return true;
+        }
+
         if (t.isIdentifier(expr)) {
             return this.estSourceDangereuseVariable(expr.name, contexteNoeud, contexteAnalyse);
         }

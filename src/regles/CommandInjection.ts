@@ -9,6 +9,7 @@ import {
     RessourceApprentissage
 } from '../types/Vulnerabilite';
 import { NoeudAvecContexte } from '../analyseur/ParseurAST';
+import { moteurTaintInterFonctions } from '../analyseur/MoteurTaintInterFonctions';
 import { ContexteAnalyse } from '../types/Vulnerabilite';
 
 /**
@@ -557,17 +558,11 @@ export class RegleCommandInjection implements RegleSecurite {
         );
         if (!aDangereuseExpression) { return null; }
 
-        // Les parties statiques contiennent des métacaractères shell
-        const texteStatique = noeud.quasis.map(q => q.value.raw).join('');
-        const contientShellMeta = /&&|\|\||\|(?!\|)|;|`/.test(texteStatique);
-
-        // OU le nom de variable assignée est un nom de commande suspect
+        // Hors d'un exec(), seul le nom désigne une commande : un « ; » ou une variable
+        // « query » se trouvent aussi dans du SQL ou du HTML. exec(variable) est suivi par le sink.
         const ligneCode = this.extraireCodeLigne(contexteAnalyse.contenu, contexteNoeud.position.debut.ligne);
-        const nomVarMatch = ligneCode.match(/(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/);
-        const nomVar = nomVarMatch?.[1] ?? '';
-        const nomVarSuspect = this.nomsVariablesSuspects.some(p => p.test(nomVar));
-
-        if (!contientShellMeta && !nomVarSuspect) { return null; }
+        const nomVar = ligneCode.match(/(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/)?.[1] ?? '';
+        if (!/^(shell|user)?(cmd|command|commande)s?$/i.test(nomVar)) { return null; }
 
         return this.creerVulnerabiliteCommande(
             noeud, 'exec_interpolation',
@@ -585,6 +580,11 @@ export class RegleCommandInjection implements RegleSecurite {
         expr: t.Node,
         contexteNoeud: NoeudAvecContexte
     ): boolean {
+        // Appel à une fonction du projet qui renvoie une entrée utilisateur : getId(req)
+        if (moteurTaintInterFonctions.appelRetourneEntree(expr, contexteNoeud)) {
+            return true;
+        }
+
         // Littéraux statiques → jamais dangereux
         if (t.isStringLiteral(expr) || t.isNumericLiteral(expr) ||
             t.isBooleanLiteral(expr) || t.isNullLiteral(expr)) {
