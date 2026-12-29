@@ -9,6 +9,7 @@ import { NoeudAvecContexte } from './ParseurAST';
  * Étiquettes suivies dans une expression :
  *  - SRC : donnée utilisateur dont la structure est libre (corps JSON, query Express)
  *  - TXT : donnée utilisateur forcément textuelle (params, en-têtes, String(x))
+ *  - IA  : réponse d'un modèle, ou paramètre qu'il choisit en appelant un outil
  *  - REQ, PAGE, TRPC, MSG : objets dont seuls certains champs viennent de l'utilisateur
  *  - v0  : valeur du paramètre 0 ; r0 : champ utilisateur lu sur le paramètre 0 (r.query…)
  */
@@ -45,7 +46,10 @@ const SOURCES_GLOBALES = /^((window|document)\.)?location(\.(search|hash|href))?
 const APPELS_SOURCES: Record<string, Etiquettes> = {
     useSearchParams: TEXTE, useParams: TEXTE, headers: TEXTE, cookies: TEXTE, useRouter: REQUETE
 };
-const FONCTIONS_NEUTRES = /^(String|decodeURI|decodeURIComponent|JSON\.stringify|path\.(join|resolve|normalize)|util\.format|Buffer\.from|atob|use)$/;
+/** SDK Vercel, OpenAI, Anthropic, Gemini : une page ou un message piégé peut dicter la réponse du modèle */
+const APPELS_IA = /^(generateText|generateObject|streamText|streamObject)$|(^|\.)(completions\.(create|parse)|responses\.(create|parse)|messages\.create|generateContent)$/;
+const REPONSE_IA: Etiquettes = new Set(['IA']);
+const FONCTIONS_NEUTRES = /^(String|decodeURI|decodeURIComponent|JSON\.stringify|(path\.)?(join|resolve|normalize)|util\.format|Buffer\.from|atob|use)$/;
 const CONSTRUCTEURS_NEUTRES = /^(URL|URLSearchParams|String|Buffer)$/;
 const FONCTIONS_ASSAINISSANTES = /sani|escape|encode|valid|clean|purif|^safe|nettoy|echapp/i;
 const METHODES_COLLECTION = /^(map|forEach|filter|flatMap|find|some|every)$/;
@@ -73,15 +77,16 @@ export class MoteurTaintInterFonctions {
      * Vrai si l'expression porte une donnée contrôlée par l'utilisateur, d'après son origine
      * réelle et jamais d'après le nom des variables.
      * `structure` : ne retient que les données qui peuvent être des objets (NoSQL, fusion).
+     * `ia` : compte aussi ce que produit un modèle d'IA.
      *
      * shortcut: les paramètres ne sont suivis que depuis les appels du même fichier,
      * à étendre quand un contrôleur et son service sont dans deux fichiers.
      */
-    estEntreeUtilisateur(expression: t.Node, contexteNoeud: NoeudAvecContexte, { structure = false } = {}): boolean {
+    estEntreeUtilisateur(expression: t.Node, contexteNoeud: NoeudAvecContexte, { structure = false, ia = true } = {}): boolean {
         const { chemin } = contexteNoeud;
         if (!chemin) { return false; }
         const etiquettes = this.evaluer(expression, this.environnement(chemin, new Set()), this.moduleDe(chemin));
-        return etiquettes.has('SRC') || (!structure && etiquettes.has('TXT'));
+        return etiquettes.has('SRC') || (!structure && etiquettes.has('TXT')) || (ia && etiquettes.has('IA'));
     }
 
     /** Vrai si l'expression ne dépend que de littéraux écrits dans le code ou de valeurs vérifiées avant l'usage */
@@ -226,6 +231,15 @@ export class MoteurTaintInterFonctions {
             ? this.nomComplet(annotation.typeAnnotation.typeName as t.Node).split('.').pop()! : '';
         if (TYPES_REQUETE.test(type)) { return REQUETE; }
 
+        // Outils d'IA : tool({ inputSchema, execute: ({ x }) => … }), tool(({ x }) => …, { schema }), server.tool(…)
+        // shortcut: le schéma n'est pas lu, un z.number() ou un z.enum() compte aussi, à affiner si le bruit le demande
+        const outil = fonction.isObjectMethod() ? fonction : fonction.parentPath;
+        if (rang === 0 && t.isObjectExpression(outil?.parent) && t.isIdentifier((outil.node as t.ObjectProperty).key, { name: 'execute' })
+            && outil.parent.properties.some((p) => t.isObjectProperty(p) && t.isIdentifier(p.key) && /^(parameters|inputSchema)$/.test(p.key.name))) {
+            return REPONSE_IA;
+        }
+        if (rang === 0 && t.isCallExpression(fonction.parent) && /(^|\.)(tool|registerTool)$/.test(this.nomComplet(fonction.parent.callee))) { return REPONSE_IA; }
+
         // Files de tâches (BullMQ) : job.data vient de l'appelant qui a créé la tâche
         if (t.isIdentifier(motif, { name: 'job' })) { return new Set(['MSG']); }
 
@@ -349,6 +363,7 @@ export class MoteurTaintInterFonctions {
             const nom = this.nomComplet(expr.callee);
             const methode = t.isMemberExpression(expr.callee) && t.isIdentifier(expr.callee.property) ? expr.callee.property.name : '';
             if (nom in APPELS_SOURCES && !module.fonctions.has(nom)) { return APPELS_SOURCES[nom]; }
+            if (APPELS_IA.test(nom)) { return REPONSE_IA; }
             if (nom === 'JSON.parse') { return new Set([...union(expr.arguments)].map((e) => e === 'TXT' ? 'SRC' : e)); }
             // Un schéma (zod, yup, joi) fixe la structure, pas le contenu des chaînes
             if (/^(safeParse|parse|parseAsync|validateSync)$/.test(methode)) { return this.enTexte(union(expr.arguments)); }
@@ -360,7 +375,7 @@ export class MoteurTaintInterFonctions {
             if (cible) {
                 const resultat = new Set<string>();
                 for (const etiquette of this.resumer(cible.fonction, cible.module)) {
-                    if (etiquette === 'SRC' || etiquette === 'TXT') { resultat.add(etiquette); continue; }
+                    if (/^(SRC|TXT|IA)$/.test(etiquette)) { resultat.add(etiquette); continue; }
                     for (const recue of this.evaluer(expr.arguments[Number(etiquette.slice(1))], env, module)) {
                         if (etiquette.startsWith('v')) {
                             if (recue !== 'REQ') { resultat.add(recue); }
@@ -375,6 +390,9 @@ export class MoteurTaintInterFonctions {
             // Méthode appelée sur une donnée suivie : req.query.x.trim(), searchParams.get()
             return t.isMemberExpression(expr.callee) || t.isOptionalMemberExpression(expr.callee) ? union([expr.callee]) : VIDE;
         }
+        // new URL(req.url).searchParams
+        const adresse = t.isNewExpression(expr) && this.nomComplet(expr.callee) === 'URL' ? expr.arguments[0] : null;
+        if (t.isMemberExpression(adresse) && t.isIdentifier(adresse.property, { name: 'url' }) && this.evaluer(adresse.object, env, module).has('REQ')) { return REQUETE; }
         if (t.isNewExpression(expr) && CONSTRUCTEURS_NEUTRES.test(this.nomComplet(expr.callee))) { return this.enTexte(union(expr.arguments)); }
         return VIDE;
     }

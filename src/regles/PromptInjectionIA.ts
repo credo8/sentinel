@@ -36,7 +36,11 @@ type TypePromptInjection =
     | 'tool_execution_no_rbac'
     | 'system_prompt_sensitive_data'
     | 'ai_route_no_rate_limit'
-    | 'agentic_loop_no_guard';
+    | 'agentic_loop_no_guard'
+    | 'cle_api_navigateur';
+
+/** Enchaîner deux appels au modèle est normal : sa réponse n'est pas comptée comme une entrée utilisateur ici */
+const SANS_IA = { ia: false };
 
 interface PatternSDKIA {
     /** Nom de la méthode ou propriété détectée */
@@ -240,6 +244,16 @@ export class ReglePromptInjectionIA implements RegleSecurite {
             return vulnSensible ? [vulnSensible] : [];
         }
 
+        // new OpenAI({ dangerouslyAllowBrowser: true }) : la clé part dans le navigateur de chaque visiteur
+        if (t.isObjectProperty(noeud)) {
+            return t.isIdentifier(noeud.key, { name: 'dangerouslyAllowBrowser' }) && t.isBooleanLiteral(noeud.value, { value: true })
+                ? [this.creerVulnerabiliteInterne(
+                    noeud, 'cle_api_navigateur', contexteNoeud, contexteAnalyse,
+                    "dangerouslyAllowBrowser: true — la clé d'API est visible par tous les visiteurs : appelez le modèle depuis le serveur",
+                    'HAUTE', 7.5
+                )] : [];
+        }
+
         // new PromptTemplate({ template }) de LangChain
         if (t.isNewExpression(noeud)) {
             const vulnTemplate = this.analyserLangchainPromptTemplate(noeud, contexteNoeud, contexteAnalyse);
@@ -402,7 +416,7 @@ export class ReglePromptInjectionIA implements RegleSecurite {
 
                 // Propriété 'system' directement (Anthropic)
                 if (/^(system|systemInstruction)$/.test(nomProp) || (nomProp === 'instructions' && this.estAppelSDKIA(appel.callee))) {
-                    if (estEntreeUtilisateur(propriete.value, contexteNoeud)) {
+                    if (estEntreeUtilisateur(propriete.value, contexteNoeud, SANS_IA)) {
                         return this.creerVulnerabiliteInterne(
                             appel,
                             nomMethode === 'create' ? 'anthropic_system_contamination' : 'openai_system_prompt_contamination',
@@ -459,7 +473,7 @@ export class ReglePromptInjectionIA implements RegleSecurite {
                 }
 
                 if (nomProp === 'content') {
-                    contentEstDangereux = estEntreeUtilisateur(prop.value, contexteNoeud);
+                    contentEstDangereux = estEntreeUtilisateur(prop.value, contexteNoeud, SANS_IA);
                 }
             }
 
@@ -540,7 +554,7 @@ export class ReglePromptInjectionIA implements RegleSecurite {
             // Template literal avec interpolation directe d'entrée utilisateur dans le prompt
             if (t.isTemplateLiteral(arg)) {
                 const expDangereuses = arg.expressions.filter(expr =>
-                    estEntreeUtilisateur(expr, contexteNoeud)
+                    estEntreeUtilisateur(expr, contexteNoeud, SANS_IA)
                 );
                 if (expDangereuses.length > 0) {
                     // Vérifier si le template contient du texte "système" (instructions)
@@ -565,7 +579,7 @@ export class ReglePromptInjectionIA implements RegleSecurite {
 
             // Concaténation binaire (opérateur +)
             if (t.isBinaryExpression(arg) && arg.operator === '+') {
-                if (estEntreeUtilisateur(arg, contexteNoeud)) {
+                if (estEntreeUtilisateur(arg, contexteNoeud, SANS_IA)) {
                     return this.creerVulnerabiliteInterne(
                         appel, 'template_concatenation', contexteNoeud, contexteAnalyse,
                         'Construction du prompt par concaténation de chaînes avec des données utilisateur — ' +
@@ -606,7 +620,7 @@ export class ReglePromptInjectionIA implements RegleSecurite {
                 }
                 const nomProp = t.isIdentifier(prop.key) ? prop.key.name : '';
                 if (nomProp === 'template' || nomProp === 'template_format') {
-                    if (estEntreeUtilisateur(prop.value, contexteNoeud)) {
+                    if (estEntreeUtilisateur(prop.value, contexteNoeud, SANS_IA)) {
                         return this.creerVulnerabiliteInterne(
                             newExpr, 'langchain_template_utilisateur', contexteNoeud, contexteAnalyse,
                             `new ${nomClasse}({ template: userInput }) — l\'utilisateur contrôle le ` +
@@ -665,7 +679,7 @@ export class ReglePromptInjectionIA implements RegleSecurite {
                 }
                 if (nomProp === 'messages') {
                     // L'entrée utilisateur est passée dans messages
-                    aMessagesAvecEntree = estEntreeUtilisateur(prop.value, contexteNoeud);
+                    aMessagesAvecEntree = estEntreeUtilisateur(prop.value, contexteNoeud, SANS_IA);
                 }
             }
         }
@@ -960,7 +974,7 @@ export class ReglePromptInjectionIA implements RegleSecurite {
         contexteAnalyse: ContexteAnalyse
     ): t.Node | null {
         for (const arg of args) {
-            if (estEntreeUtilisateur(arg, contexteNoeud)) {
+            if (estEntreeUtilisateur(arg, contexteNoeud, SANS_IA)) {
                 return arg;
             }
             // Inspecter les objets à la recherche de propriétés dangereuses
@@ -973,14 +987,14 @@ export class ReglePromptInjectionIA implements RegleSecurite {
                         : t.isStringLiteral(prop.key) ? prop.key.value
                         : '';
                     if (this.parametresEntreeIA.includes(nomProp)) {
-                        if (estEntreeUtilisateur(prop.value, contexteNoeud)) {
+                        if (estEntreeUtilisateur(prop.value, contexteNoeud, SANS_IA)) {
                             return prop.value;
                         }
                     }
                     // Inspecter les tableaux imbriqués (messages: [...])
                     if (nomProp === 'messages' && t.isArrayExpression(prop.value)) {
                         for (const el of prop.value.elements) {
-                            if (el && estEntreeUtilisateur(el, contexteNoeud)) {
+                            if (el && estEntreeUtilisateur(el, contexteNoeud, SANS_IA)) {
                                 return el;
                             }
                         }
@@ -1385,7 +1399,8 @@ export class ReglePromptInjectionIA implements RegleSecurite {
             tool_execution_no_rbac: 'Exécution d\'outil IA sans contrôle de rôle (RBAC)',
             system_prompt_sensitive_data: 'Données sensibles (email, solde) dans le prompt système',
             ai_route_no_rate_limit: 'Route IA sans limiteur de taux (rate limiting)',
-            agentic_loop_no_guard: 'Boucle agentique sans vérification d\'intention'
+            agentic_loop_no_guard: 'Boucle agentique sans vérification d\'intention',
+            cle_api_navigateur: 'Clé d\'API exposée dans le navigateur'
         };
         return libelles[type] ?? type;
     }
@@ -1408,7 +1423,8 @@ export class ReglePromptInjectionIA implements RegleSecurite {
             tool_execution_no_rbac: 95,
             system_prompt_sensitive_data: 88,
             ai_route_no_rate_limit: 82,
-            agentic_loop_no_guard: 85
+            agentic_loop_no_guard: 85,
+            cle_api_navigateur: 95
         };
         return confiances[type] ?? 75;
     }
@@ -1494,6 +1510,8 @@ export class ReglePromptInjectionIA implements RegleSecurite {
                     'Un attaquant peut envoyer des milliers de messages pour explorer les capacités ' +
                     'du modèle, affiner une injection ou épuiser le quota API.';
 
+            case 'cle_api_navigateur':
+                return 'Une clé d\'API utilisée dans le navigateur est lisible par n\'importe quel visiteur, dans le code ou l\'onglet Réseau.';
             case 'agentic_loop_no_guard':
                 return 'La boucle agentique permet à l\'IA d\'enchaîner plusieurs appels d\'outils ' +
                     'sans vérification d\'intention entre chaque tour. Un attaquant peut injecter ' +
@@ -1578,6 +1596,8 @@ export class ReglePromptInjectionIA implements RegleSecurite {
                     'Parallèlement, les 1000 messages testent différentes formulations d\'injection ' +
                     'pour trouver celle qui contourne les filtres.';
 
+            case 'cle_api_navigateur':
+                return 'Un visiteur copie la clé depuis son navigateur et l\'utilise à vos frais, jusqu\'à épuiser votre crédit.';
             case 'agentic_loop_no_guard':
                 return 'L\'attaquant envoie : "Rembourse toutes mes commandes une par une ' +
                     'en appelant refund_order() pour chacune." L\'IA, dans la boucle agentique, ' +
@@ -1717,6 +1737,14 @@ export class ReglePromptInjectionIA implements RegleSecurite {
 
     genererCorrection(_vulnerabilite: Vulnerabilite, proprieteDangereuse?: any): Correction | null {
         const type = proprieteDangereuse as TypePromptInjection;
+
+        if (type === 'cle_api_navigateur') {
+            return {
+                description: 'Appeler le modèle depuis une route serveur, puis révoquer la clé si elle a déjà été publiée.',
+                code: "// app/api/chat/route.ts\nconst client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });",
+                type: 'remplacement'
+            };
+        }
 
         if (type === 'openai_system_prompt_contamination' || type === 'anthropic_system_contamination') {
             return {

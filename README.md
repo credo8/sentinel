@@ -2,7 +2,7 @@
 
 **L'extension VS Code qui vous aide à écrire du code sécurisé, dès la première ligne.**
 
-Sentinel analyse votre code JavaScript et TypeScript en temps réel, pendant que vous tapez. Dès qu'une vulnérabilité est détectée, elle est immédiatement soulignée, expliquée, et une correction adaptée à votre contexte vous est proposée.
+Sentinel analyse votre code JavaScript et TypeScript en temps réel, pendant que vous tapez. Il est spécialisé dans **Next.js, NestJS, Prisma et les applications d'IA**. Dès qu'une vulnérabilité est détectée, elle est immédiatement soulignée, expliquée, et une correction adaptée à votre contexte vous est proposée.
 
 **Objectif :** Ne plus jamais déployer de code vulnérable sans le savoir.
 
@@ -73,21 +73,70 @@ if (!user) {
 
 ## Vulnérabilités détectées (13 types)
 
-| # | Vulnérabilité | Exemple |
+| # | Vulnérabilité | Exemple signalé |
 |---|---------------|---------|
-| 1 | Injection SQL | `$queryRawUnsafe` avec concaténation |
-| 2 | XSS stocké | `Review.create({ content })` sans sanitisation |
-| 3 | Path Traversal | `path.join(baseDir, userInput)` |
-| 4 | Command Injection | `exec("convert " + format)` |
-| 5 | SSRF | `axios.get(userUrl)` |
-| 6 | Prototype Pollution | `Object.assign(target, req.body)` |
+| 1 | Injection SQL | ``db.query(`… WHERE id = ${id}`)``, `sql.raw()` de Drizzle, QueryBuilder TypeORM |
+| 2 | XSS | `dangerouslySetInnerHTML` ou `innerHTML` avec une donnée utilisateur ou une réponse d'IA |
+| 3 | Path Traversal | `fs.readFile('docs/' + params.nom)` |
+| 4 | Command Injection | `exec("convert " + format)`, y compris depuis un outil d'IA |
+| 5 | SSRF | `fetch(url)`, `HttpService` de NestJS |
+| 6 | Prototype Pollution | `Object.assign(cible, req.body)` |
 | 7 | NoSQL Injection | `Model.find(req.body)` |
-| 8 | Prisma Raw Unsafe | `$queryRawUnsafe` |
+| 8 | Prisma Raw Unsafe | `$queryRawUnsafe`, `Prisma.raw` |
 | 9 | Crypto faible | MD5, SHA1, `Math.random()` |
 | 10 | Secrets hardcodés | `const JWT_SECRET = "..."` |
-| 11 | Prompt Injection IA | `content: message` dans OpenAI |
-| 12 | Open Redirect | `res.redirect(req.query.url)` |
-| 13 | Validation manquante | `total` venant du frontend |
+| 11 | Prompt Injection IA | donnée utilisateur dans la consigne système, clé d'API dans le navigateur |
+| 12 | Open Redirect | `redirect(searchParams.next)`, `router.push()` |
+| 13 | Validation manquante | `@Body() body: any`, `prisma.user.create({ data: req.body })` |
+
+Une donnée est suivie depuis sa source réelle (requête, formulaire, paramètre de route, réponse d'un modèle) jusqu'à l'appel dangereux. Le nom d'une variable ne déclenche jamais d'alerte à lui seul, et une valeur vérifiée ou nettoyée avant usage n'est pas signalée.
+
+### Limites connues
+
+- Les paramètres d'une fonction ne sont suivis que depuis les appels du même fichier. Entre un contrôleur et un service NestJS placés dans deux fichiers, seules les requêtes SQL et Prisma brutes sont signalées, en sévérité moyenne.
+- Sentinel complète une relecture et des tests de sécurité, il ne les remplace pas.
+
+Pour ignorer un problème : `// sentinel-ignore` sur la ligne ou juste au-dessus, `// sentinel-ignore-file` pour tout le fichier.
+
+---
+
+## Ligne de commande et GitHub
+
+La même analyse fonctionne sans VS Code :
+
+```bash
+npm run compile
+node dist/cli.js src                                        # rapport lisible
+node dist/cli.js src --format sarif --sortie sentinel.sarif # rapport pour GitHub
+node dist/cli.js src --seuil critique                       # n'échoue que sur les failles critiques
+```
+
+La commande renvoie `0` si rien n'atteint le seuil (`haute` par défaut), `1` s'il est atteint, `2` si l'analyse est incomplète.
+
+Pour bloquer une demande de fusion et afficher les problèmes sur les lignes concernées, créez `.github/workflows/sentinel.yml` :
+
+```yaml
+name: Sentinel
+on: pull_request
+permissions:
+  contents: read
+  security-events: write
+jobs:
+  sentinel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: credo8/sentinel@main
+        with:
+          chemin: src
+          seuil: haute
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: sentinel.sarif
+```
+
+L'affichage des problèmes dans GitHub (dernière étape) est gratuit pour les dépôts publics ; un dépôt privé demande GitHub Code Security.
 
 ---
 
@@ -128,8 +177,8 @@ npm run compile
 
 ## Prérequis
 
-- Node.js 18 ou supérieur
-- VS Code 1.85 ou supérieur
+- Node.js 22 ou supérieur
+- VS Code 1.109 ou supérieur
 - Git
 
 ---

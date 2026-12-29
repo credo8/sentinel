@@ -10,6 +10,7 @@ import {
     Vulnerabilite
 } from '../types/Vulnerabilite';
 import { NoeudAvecContexte } from '../analyseur/ParseurAST';
+import { estEntreeUtilisateur } from '../analyseur/MoteurTaintInterFonctions';
 
 // ---------------------------------------------------------------------------
 // Types internes
@@ -190,6 +191,12 @@ export class RegleNestValidationManquante implements RegleSecurite {
             if (vulnMassAssign) {
                 vulnerabilites.push(vulnMassAssign);
             }
+        }
+
+        // Prisma : create({ data: req.body }), findFirst({ where: req.body })
+        if (t.isCallExpression(noeud)) {
+            const vulnPrisma = this.analyserObjetClientPrisma(noeud, contexteNoeud, contexteAnalyse);
+            if (vulnPrisma) { vulnerabilites.push(vulnPrisma); }
         }
 
         // 5. Détection Express : total financier venant de req.body sans recalcul serveur
@@ -535,6 +542,46 @@ export class RegleNestValidationManquante implements RegleSecurite {
             );
         }
 
+        return null;
+    }
+
+    /** Objet du client remis entier à Prisma : il choisit les champs écrits (role, isAdmin) ou les filtres lus */
+    private analyserObjetClientPrisma(
+        appel: t.CallExpression,
+        contexteNoeud: NoeudAvecContexte,
+        contexteAnalyse: ContexteAnalyse
+    ): Vulnerabilite | null {
+        const nom = obtenirNomComplet(appel.callee);
+        const options = appel.arguments[0];
+        if (!t.isObjectExpression(options)
+            || !/(^|\.)(prisma\w*|tx|db)\.\w+\.(create|createMany|update|updateMany|upsert|delete|deleteMany|find\w+|count)$/i.test(nom)) { return null; }
+
+        for (const option of options.properties) {
+            if (!t.isObjectProperty(option) || !t.isIdentifier(option.key) || !/^(data|create|update|where)$/.test(option.key.name)) { continue; }
+            const etale = t.isObjectExpression(option.value) ? option.value.properties.find((p) => t.isSpreadElement(p)) : null;
+            const objet = t.isSpreadElement(etale) ? etale.argument : option.value;
+            if (t.isObjectExpression(objet) || !estEntreeUtilisateur(objet, contexteNoeud, { structure: true, ia: false })) { continue; }
+
+            // @Body() dto: CreerUtilisateurDto : le DTO et le ValidationPipe ont leurs propres contrôles
+            const liaison = t.isIdentifier(objet) ? contexteNoeud.chemin?.scope.getBinding(objet.name) : null;
+            const annotation = liaison?.kind === 'param' ? liaison.identifier.typeAnnotation : null;
+            if (t.isTSTypeAnnotation(annotation) && t.isTSTypeReference(annotation.typeAnnotation)) { continue; }
+
+            const ecrit = option.key.name !== 'where';
+            const vuln = this.creerVulnerabiliteInterne(
+                appel, 'mass_assignment_sans_whitelist', contexteNoeud, contexteAnalyse,
+                ecrit ? `${nom}() enregistre tout l'objet envoyé par le client : il peut y ajouter role ou isAdmin`
+                    : `${nom}() filtre avec un objet envoyé par le client : il peut lire ou modifier d'autres lignes`,
+                'HAUTE', 7.8
+            );
+            vuln.correction = {
+                description: 'Choisir un à un les champs acceptés, après validation (zod, class-validator).',
+                code: ecrit ? 'const { nom, email } = schema.parse(corps);\n// …\ndata: { nom, email }' : 'where: { id: String(corps.id) }',
+                type: 'remplacement'
+            };
+            vuln.correctionsAlternatives = undefined;
+            return vuln;
+        }
         return null;
     }
 
@@ -1314,11 +1361,12 @@ export class RegleNestValidationManquante implements RegleSecurite {
         contexteNoeud: NoeudAvecContexte,
         contexteAnalyse: ContexteAnalyse
     ): Vulnerabilite | null {
-        const champsPrix = new Set(['total', 'price', 'amount', 'montant', 'prix', 'cost', 'fee']);
+        const champsPrix = new Set(['total', 'price', 'amount', 'montant', 'prix', 'cost', 'fee', 'balance', 'solde']);
         const champsBalance = new Set(['balance', 'decrement', 'increment', 'amount', 'solde']);
 
         // Cas 1 : { decrement: total } où total vient de req.body
-        if (t.isObjectProperty(noeud) && t.isIdentifier(noeud.key)) {
+        // (`const { amount } = req.body` est une lecture, traitée au cas 2)
+        if (t.isObjectProperty(noeud) && t.isIdentifier(noeud.key) && !t.isObjectPattern(contexteNoeud.parents[0])) {
             if (!champsBalance.has(noeud.key.name.toLowerCase())) { return null; }
             const valeur = noeud.value;
             if (!t.isIdentifier(valeur)) { return null; }
@@ -1350,10 +1398,10 @@ export class RegleNestValidationManquante implements RegleSecurite {
         if (t.isVariableDeclarator(noeud) && t.isObjectPattern(noeud.id) && noeud.init) {
             if (!this.expressionVientDeReqBody(noeud.init)) { return null; }
             const proprietes = noeud.id.properties;
-            const extraitTotal = proprietes.some(p =>
+            const montant = proprietes.find((p): p is t.ObjectProperty & { key: t.Identifier } =>
                 t.isObjectProperty(p) && t.isIdentifier(p.key) && champsPrix.has(p.key.name.toLowerCase())
             );
-            if (!extraitTotal) { return null; }
+            if (!montant) { return null; }
 
             // Vérifier que le contexte est une route financière (orders, checkout, payment)
             const codeLocal = this.obtenirLignesVoisinesNest(contexteNoeud, contexteAnalyse, 30);
@@ -1362,8 +1410,8 @@ export class RegleNestValidationManquante implements RegleSecurite {
 
             return this.creerVulnerabiliteInterne(noeud, 'mass_assignment_sans_whitelist',
                 contexteNoeud, contexteAnalyse,
-                `Validation manquante — "total" est extrait de req.body dans une route financière. ` +
-                `Le total doit être recalculé côté serveur à partir des prix en base de données, ` +
+                `Validation manquante — "${montant.key.name}" est extrait de req.body dans une route financière. ` +
+                `Ce montant doit être recalculé ou contrôlé côté serveur, ` +
                 `jamais accepté tel quel du client.`,
                 'HAUTE', 7.5
             );

@@ -280,9 +280,11 @@ export class RegleNextOpenRedirect implements RegleSecurite {
         const nomObjet = this.obtenirNomObjet(appel.callee);
 
         const methodesRouter = ['push', 'replace'];
-        const objetRouter = ['router'];
+        const declaration = contexteNoeud.chemin?.scope.getBinding(nomObjet)?.path.node;
+        const estRouter = nomObjet === 'router' || (t.isVariableDeclarator(declaration)
+            && t.isCallExpression(declaration.init) && obtenirNomComplet(declaration.init.callee) === 'useRouter');
 
-        if (!methodesRouter.includes(nomMethode) || !objetRouter.includes(nomObjet)) {
+        if (!methodesRouter.includes(nomMethode) || !estRouter) {
             return null;
         }
 

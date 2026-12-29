@@ -4,6 +4,9 @@
 
 ### Added
 
+- Command line (`dist/cli.js`) with text, JSON and SARIF output, and a GitHub Action (`action.yml`).
+- Next.js, NestJS, Prisma and AI coverage: LLM tools and LLM output as untrusted data, Drizzle `sql.raw`, TypeORM QueryBuilder, NestJS `HttpService`, client objects passed whole to Prisma, API keys exposed in the browser.
+- MIT licence file.
 - New built-in security rules:
   - Command Injection
   - SSRF
@@ -18,6 +21,9 @@
 
 ### Changed
 
+- Data is judged on its origin, never on variable names (34 alerts down to 2 on the source of mocha and ajv).
+- `sentinel.reglesActives` is the only place where rules are switched off; Sentinel no longer writes to user settings.
+- 23 settings without visible effect removed.
 - Dashboard bulk correction now applies real fixes file by file through extension commands.
 - Dashboard now keeps a correction history and resolved vulnerability tracking.
 - Framework detection now uses AST import/require analysis with fallback text checks.

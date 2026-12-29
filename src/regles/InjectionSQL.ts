@@ -137,6 +137,17 @@ export class RegleInjectionSQL implements RegleSecurite {
     ): Vulnerabilite | null {
         const nomMethode = obtenirNomMethode(appel.callee);
 
+        // Morceaux de requête : TypeORM where(`nom = '${x}'`), Knex whereRaw(x)
+        const fragment = appel.arguments[0];
+        const texteConstruit = t.isTemplateLiteral(fragment) || t.isBinaryExpression(fragment);
+        if (fragment && (/^(where|having|orderBy|groupBy|join|select)Raw$/.test(nomMethode)
+            || (texteConstruit && /^(where|andWhere|orWhere|having|andHaving|orHaving|orderBy|addOrderBy)$/.test(nomMethode)))) {
+            return estEntreeUtilisateur(fragment, contexteNoeud) ? this.creerVulnerabiliteInjectionSQL(
+                appel, 'template_literal', contexteNoeud, contexteAnalyse,
+                `Donnée utilisateur insérée dans le SQL de ${nomMethode}() : passez-la en paramètre`
+            ) : null;
+        }
+
         if (!this.estMethodeBaseDonnees(nomMethode)) {
             return null;
         }
@@ -158,7 +169,14 @@ export class RegleInjectionSQL implements RegleSecurite {
 
         // map.get(id), commande.execute(dto) : ces noms ne désignent une base que si l'argument est du SQL
         if (!/quer|raw/i.test(nomMethode) && !this.contientSQL(requete, contexteNoeud)) { return null; }
-        if (!estEntreeUtilisateur(requete, contexteNoeud)) { return null; }
+        if (!estEntreeUtilisateur(requete, contexteNoeud)) {
+            const parametre = this.parametreInsere(requete, contexteNoeud);
+            return parametre ? this.creerVulnerabiliteInjectionSQL(
+                appel, 'template_literal', contexteNoeud, contexteAnalyse,
+                `Paramètre "${parametre}" inséré dans une requête SQL : sûr seulement si aucun appelant ne lui passe une donnée utilisateur`,
+                'MOYENNE'
+            ) : null;
+        }
 
         const [type, message] = t.isTemplateLiteral(requete)
             ? ['template_literal', 'Donnée utilisateur insérée dans une requête SQL par un template literal']
@@ -166,6 +184,25 @@ export class RegleInjectionSQL implements RegleSecurite {
             : t.isIdentifier(requete) ? ['identifier_taint', `Variable "${requete.name}" construite avec une donnée utilisateur, puis utilisée comme requête SQL`]
             : ['identifier_taint', 'Requête SQL fournie par une donnée utilisateur'];
         return this.creerVulnerabiliteInjectionSQL(appel, type, contexteNoeud, contexteAnalyse, message);
+    }
+
+    /**
+     * Nom du paramètre de fonction inséré à la place d'une valeur SQL (`WHERE nom = '${nom}'`).
+     * Un service ne voit pas d'où viennent ses paramètres, mais une valeur se passe toujours à part.
+     */
+    private parametreInsere(requete: t.Node, contexteNoeud: NoeudAvecContexte): string | null {
+        const portee = contexteNoeud.chemin?.scope;
+        const declaration = t.isIdentifier(requete) ? portee?.getBinding(requete.name)?.path.node : null;
+        const texte = t.isVariableDeclarator(declaration) ? declaration.init : requete;
+        if (!t.isTemplateLiteral(texte)) { return null; }
+        for (const [i, expression] of texte.expressions.entries()) {
+            if (!t.isIdentifier(expression) || !/(=|<|>|\bLIKE|\bIN\s*\()\s*['"%]*$/i.test(texte.quasis[i].value.raw)) { continue; }
+            const liaison = portee?.getBinding(expression.name);
+            const annotation = liaison?.identifier.typeAnnotation;
+            const numerique = t.isTSTypeAnnotation(annotation) && /^TS(Number|Boolean|BigInt)Keyword$/.test(annotation.typeAnnotation.type);
+            if (liaison?.kind === 'param' && !numerique) { return expression.name; }
+        }
+        return null;
     }
 
     /** Vrai si l'expression, ou la variable qu'elle désigne, contient du texte SQL */
@@ -338,7 +375,8 @@ export class RegleInjectionSQL implements RegleSecurite {
         type: string,
         contexteNoeud: NoeudAvecContexte,
         contexteAnalyse: ContexteAnalyse,
-        message: string
+        message: string,
+        severite: Severite = this.severiteParDefaut
     ): Vulnerabilite {
 
         const ressources: RessourceApprentissage[] = [
@@ -365,7 +403,7 @@ export class RegleInjectionSQL implements RegleSecurite {
             idRegle: this.id,
             nom: this.nom,
             categorie: this.categorie,
-            severite: this.severiteParDefaut,
+            severite,
             confidence: 85,
             fichier: contexteAnalyse.fichier,
             ligne: contexteNoeud.position.debut.ligne,

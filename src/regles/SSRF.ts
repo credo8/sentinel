@@ -88,6 +88,10 @@ export class RegleSSRF implements RegleSecurite {
         { nom: 'axios.request',       type: 'requete_http_directe', severite: 'critique', description: 'axios.request() avec URL utilisateur' },
         { nom: 'axios',               type: 'requete_http_directe', severite: 'critique', description: 'axios() appelé directement avec objet config contenant url' },
 
+        // HttpService de NestJS
+        ...['get', 'post', 'put', 'patch', 'delete', 'head', 'request'].map((m): SinkHttp => (
+            { nom: `httpService.${m}`, type: 'requete_http_directe', severite: 'critique', description: `httpService.${m}() avec URL utilisateur` })),
+
         // fetch natif et node-fetch
         { nom: 'fetch',               type: 'requete_http_directe', severite: 'critique', description: 'fetch() avec URL utilisateur' },
         { nom: 'nodeFetch',           type: 'requete_http_directe', severite: 'critique', description: 'node-fetch() avec URL utilisateur' },
