@@ -1,13 +1,13 @@
 // src/regles/InjectionSQL.ts
 
 import * as t from '@babel/types';
+import { obtenirNomMethode } from './noms';
 import { 
     RegleSecurite, 
     Vulnerabilite, 
     Correction,
     Severite,
     creerVulnerabilite,
-    MetadonneesOWASP,
     RessourceApprentissage 
 } from '../types/Vulnerabilite';
 import { NoeudAvecContexte } from '../analyseur/ParseurAST';
@@ -118,7 +118,7 @@ export class RegleInjectionSQL implements RegleSecurite {
     private estImbriqueDansAppelDB(contexteNoeud: NoeudAvecContexte): boolean {
         for (const parent of contexteNoeud.parents) {
             if (t.isCallExpression(parent)) {
-                const nomMethode = this.obtenirNomMethode(parent.callee);
+                const nomMethode = obtenirNomMethode(parent.callee);
                 if (this.estMethodeBaseDonnees(nomMethode)) {
                     return true;
                 }
@@ -135,7 +135,7 @@ export class RegleInjectionSQL implements RegleSecurite {
         contexteNoeud: NoeudAvecContexte,
         contexteAnalyse: ContexteAnalyse
     ): Vulnerabilite | null {
-        const nomMethode = this.obtenirNomMethode(appel.callee);
+        const nomMethode = obtenirNomMethode(appel.callee);
 
         if (!this.estMethodeBaseDonnees(nomMethode)) {
             return null;
@@ -256,7 +256,7 @@ export class RegleInjectionSQL implements RegleSecurite {
         // Vérifier les parents pour le contexte
         for (const parent of contexteNoeud.parents) {
             if (t.isCallExpression(parent)) {
-                const nomMethode = this.obtenirNomMethode(parent.callee);
+                const nomMethode = obtenirNomMethode(parent.callee);
                 if (this.estMethodeBaseDonnees(nomMethode)) {
                     return true;
                 }
@@ -305,23 +305,6 @@ export class RegleInjectionSQL implements RegleSecurite {
     }
 
     /**
-     * Obtient le nom d'une méthode/function
-     */
-    private obtenirNomMethode(callee: t.Node): string {
-        if (t.isIdentifier(callee)) {
-            return callee.name;
-        }
-        
-        if (t.isMemberExpression(callee)) {
-            if (t.isIdentifier(callee.property)) {
-                return callee.property.name;
-            }
-        }
-        
-        return '';
-    }
-
-    /**
      * Vérifie si c'est une méthode de base de données (SQL brut uniquement)
      */
     private estMethodeBaseDonnees(nom: string): boolean {
@@ -357,22 +340,6 @@ export class RegleInjectionSQL implements RegleSecurite {
         contexteAnalyse: ContexteAnalyse,
         message: string
     ): Vulnerabilite {
-        const metadonneesOWASP: MetadonneesOWASP = {
-            idOWASP: 'A03:2021',
-            categorieOWASP: 'Injection',
-            titreOWASP: 'Injection SQL',
-            descriptionOWASP: 'Les injections SQL se produisent lorsque des données non fiables sont envoyées à un interpréteur dans le cadre d\'une commande ou d\'une requête. Les données hostiles de l\'attaquant peuvent tromper l\'interpréteur pour qu\'il exécute des commandes non voulues ou accède à des données sans autorisation.',
-            impactPotentiel: 'Vol, modification ou suppression de données; exécution de commandes d\'administration; contournement de l\'authentification',
-            vecteurAttaque: 'L\'attaquant envoie des données malveillantes dans les paramètres d\'une requête SQL',
-            contreMesures: [
-                'Utiliser des requêtes paramétrées (Prepared Statements)',
-                'Utiliser des procédures stockées',
-                'Échapper toutes les entrées utilisateur',
-                'Utiliser des ORMs avec paramétrage',
-                'Valider et sanitizer toutes les entrées',
-                'Privilège minimum pour les comptes de base de données'
-            ]
-        };
 
         const ressources: RessourceApprentissage[] = [
             {
@@ -408,10 +375,7 @@ export class RegleInjectionSQL implements RegleSecurite {
             impactSecurite: 'Vol, modification ou suppression de données sensibles; élévation de privilèges; exécution de commandes arbitraires.',
             scenarioAttaque: 'Un attaquant injecte " OR 1=1 --" pour contourner l\'authentification, ou "; DROP TABLE users --" pour supprimer des tables.',
             codeVulnerable,
-            metadonneesOWASP: metadonneesOWASP,
             ressources: ressources,
-            complexiteExploitation: 'FAIBLE',
-            impactMetier: 'ELEVE',
             cvssScore: 9.8
         });
 

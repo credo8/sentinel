@@ -1,9 +1,9 @@
 import * as t from '@babel/types';
+import { obtenirNomComplet, obtenirNomMethode } from './noms';
 import {
     ContexteAnalyse,
     Correction,
     creerVulnerabilite,
-    MetadonneesOWASP,
     RessourceApprentissage,
     RegleSecurite,
     Severite,
@@ -30,10 +30,8 @@ type TypePromptInjection =
     | 'langchain_template_utilisateur'
     | 'llamaindex_query_direct'
     | 'indirect_fetch_to_llm'
-    | 'indirect_file_to_llm'
     | 'template_concatenation'
     | 'openai_responses_api'
-    | 'tool_result_injection'
     | 'openai_tool_calling_privileged'
     | 'tool_execution_no_rbac'
     | 'system_prompt_sensitive_data'
@@ -324,7 +322,7 @@ export class ReglePromptInjectionIA implements RegleSecurite {
         contexteAnalyse: ContexteAnalyse
     ): Vulnerabilite[] {
         const vulnerabilites: Vulnerabilite[] = [];
-        const nomMethode = this.obtenirNomMethode(appel.callee);
+        const nomMethode = obtenirNomMethode(appel.callee);
 
         const patternsTrouves = this.patternsSDK.filter(p => p.methode === nomMethode);
         if (patternsTrouves.length === 0) {
@@ -379,7 +377,7 @@ export class ReglePromptInjectionIA implements RegleSecurite {
         contexteNoeud: NoeudAvecContexte,
         contexteAnalyse: ContexteAnalyse
     ): Vulnerabilite | null {
-        const nomMethode = this.obtenirNomMethode(appel.callee);
+        const nomMethode = obtenirNomMethode(appel.callee);
         const methodesIA = ['create', 'generateContent', 'getGenerativeModel', 'sendMessage', 'call', 'invoke', 'run', ...METHODES_VERCEL];
 
         if (!methodesIA.includes(nomMethode)) {
@@ -489,7 +487,7 @@ export class ReglePromptInjectionIA implements RegleSecurite {
         contexteNoeud: NoeudAvecContexte,
         contexteAnalyse: ContexteAnalyse
     ): Vulnerabilite | null {
-        const nomMethode = this.obtenirNomMethode(appel.callee);
+        const nomMethode = obtenirNomMethode(appel.callee);
         const methodesIA = ['create', 'generateContent', 'sendMessage', 'call', 'invoke', 'run', 'complete'];
 
         if (!methodesIA.includes(nomMethode)) {
@@ -526,7 +524,7 @@ export class ReglePromptInjectionIA implements RegleSecurite {
         contexteNoeud: NoeudAvecContexte,
         contexteAnalyse: ContexteAnalyse
     ): Vulnerabilite | null {
-        const nomMethode = this.obtenirNomMethode(appel.callee);
+        const nomMethode = obtenirNomMethode(appel.callee);
         const methodesIA = ['create', 'generateContent', 'sendMessage', 'call', 'invoke', 'run', 'complete'];
 
         if (!methodesIA.includes(nomMethode)) {
@@ -639,11 +637,11 @@ export class ReglePromptInjectionIA implements RegleSecurite {
         contexteNoeud: NoeudAvecContexte,
         contexteAnalyse: ContexteAnalyse
     ): Vulnerabilite | null {
-        const nomMethode = this.obtenirNomMethode(appel.callee);
+        const nomMethode = obtenirNomMethode(appel.callee);
         if (nomMethode !== 'create') { return null; }
 
         // Vérifier que c'est bien un appel openai.chat.completions.create (ou variante)
-        const nomComplet = this.obtenirNomComplet(appel.callee);
+        const nomComplet = obtenirNomComplet(appel.callee);
         if (!/openai|completions/i.test(nomComplet)) { return null; }
 
         // Chercher la propriété `tools` dans l'objet argument
@@ -710,7 +708,7 @@ export class ReglePromptInjectionIA implements RegleSecurite {
         contexteNoeud: NoeudAvecContexte,
         contexteAnalyse: ContexteAnalyse
     ): Vulnerabilite | null {
-        const nomCallee = this.obtenirNomMethode(appel.callee);
+        const nomCallee = obtenirNomMethode(appel.callee);
         if (!/^(executerOutil|executeTool|runTool|dispatchTool|handleToolCall|processToolCall)$/.test(nomCallee)) {
             return null;
         }
@@ -756,7 +754,7 @@ export class ReglePromptInjectionIA implements RegleSecurite {
         const champsSensibles = ['email', 'balance', 'password', 'role', 'token', 'secret'];
         const expresSensibles = template.expressions.filter(expr => {
             if (!t.isExpression(expr)) { return false; }
-            const nom = this.obtenirNomComplet(expr).toLowerCase();
+            const nom = obtenirNomComplet(expr).toLowerCase();
             return champsSensibles.some(c => nom.includes(c));
         });
 
@@ -774,7 +772,7 @@ export class ReglePromptInjectionIA implements RegleSecurite {
         }
 
         const champsNoms = expresSensibles
-            .map(e => this.obtenirNomComplet(e as t.Node))
+            .map(e => obtenirNomComplet(e as t.Node))
             .join(', ');
 
         return this.creerVulnerabiliteInterne(
@@ -796,10 +794,10 @@ export class ReglePromptInjectionIA implements RegleSecurite {
         contexteNoeud: NoeudAvecContexte,
         contexteAnalyse: ContexteAnalyse
     ): Vulnerabilite | null {
-        const nomMethode = this.obtenirNomMethode(appel.callee);
+        const nomMethode = obtenirNomMethode(appel.callee);
         if (!['post', 'get', 'put', 'patch'].includes(nomMethode)) { return null; }
 
-        const nomComplet = this.obtenirNomComplet(appel.callee);
+        const nomComplet = obtenirNomComplet(appel.callee);
         if (!/^(router|app)\.(post|get|put|patch)$/i.test(nomComplet)) { return null; }
 
         if (!/openai|anthropic|generative-?ai|langchain|llamaindex|generateText|streamText/i.test(contexteAnalyse.contenu)) { return null; }
@@ -815,7 +813,7 @@ export class ReglePromptInjectionIA implements RegleSecurite {
         const middlewares = appel.arguments.slice(1, -1);
         const aRateLimit = middlewares.some(mw => {
             if (t.isSpreadElement(mw)) { return false; }
-            const nom = this.obtenirNomComplet(mw as t.Node);
+            const nom = obtenirNomComplet(mw as t.Node);
             return /rateLimit|limiter|throttle|slowDown|apiLimiter/i.test(nom);
         });
         if (aRateLimit) { return null; }
@@ -907,7 +905,7 @@ export class ReglePromptInjectionIA implements RegleSecurite {
             return false;
         }
 
-        const nomCompletCallee = this.obtenirNomComplet(callee);
+        const nomCompletCallee = obtenirNomComplet(callee);
 
         // Patterns de chemins SDK IA connus
         const patternsSDKIA = [
@@ -946,7 +944,7 @@ export class ReglePromptInjectionIA implements RegleSecurite {
 
         // Vérification par nom d'objet seul (heuristique)
         const nomObjet = this.obtenirNomObjet(callee).toLowerCase();
-        const nomMethode = this.obtenirNomMethode(callee).toLowerCase();
+        const nomMethode = obtenirNomMethode(callee).toLowerCase();
         const motsClésIA = ['openai', 'anthropic', 'gemini', 'claude', 'llm', 'model', 'chain', 'inference', 'ai', 'gpt'];
         const methodesIA = ['create', 'generatecontent', 'sendmessage', 'call', 'invoke', 'run', 'query', 'complete', 'chat'];
 
@@ -1020,8 +1018,8 @@ export class ReglePromptInjectionIA implements RegleSecurite {
         }
 
         if (t.isCallExpression(noeud)) {
-            const nomMethode = this.obtenirNomMethode(noeud.callee).toLowerCase();
-            const nomComplet = this.obtenirNomComplet(noeud.callee).toLowerCase();
+            const nomMethode = obtenirNomMethode(noeud.callee).toLowerCase();
+            const nomComplet = obtenirNomComplet(noeud.callee).toLowerCase();
             return /^(fetch|readfile|readfilesync)$/.test(nomMethode) || /^axios\b/.test(nomComplet);
         }
 
@@ -1053,49 +1051,12 @@ export class ReglePromptInjectionIA implements RegleSecurite {
         return marqueurs.some(m => m.test(texte));
     }
 
-    // -----------------------------------------------------------------------
-    // Helpers AST
-    // -----------------------------------------------------------------------
-
-    private obtenirNomMethode(callee: t.Node): string {
-        if (t.isIdentifier(callee)) {
-            return callee.name;
-        }
-        if (t.isMemberExpression(callee) && t.isIdentifier(callee.property)) {
-            return callee.property.name;
-        }
-        return '';
-    }
-
     private obtenirNomObjet(callee: t.Node): string {
         if (t.isMemberExpression(callee) && t.isIdentifier(callee.object)) {
             return callee.object.name;
         }
         if (t.isMemberExpression(callee) && t.isMemberExpression(callee.object)) {
-            return this.obtenirNomComplet(callee.object);
-        }
-        return '';
-    }
-
-    private obtenirNomComplet(noeud: t.Node): string {
-        if (t.isIdentifier(noeud)) {
-            return noeud.name;
-        }
-        if (t.isMemberExpression(noeud)) {
-            const parties: string[] = [];
-            let courant: t.Node = noeud;
-            while (t.isMemberExpression(courant)) {
-                if (t.isIdentifier(courant.property)) {
-                    parties.unshift(courant.property.name);
-                } else if (t.isStringLiteral(courant.property)) {
-                    parties.unshift(courant.property.value);
-                }
-                courant = courant.object;
-            }
-            if (t.isIdentifier(courant)) {
-                parties.unshift(courant.name);
-            }
-            return parties.join('.');
+            return obtenirNomComplet(callee.object);
         }
         return '';
     }
@@ -1113,33 +1074,6 @@ export class ReglePromptInjectionIA implements RegleSecurite {
         severite: Severite,
         cvss: number
     ): Vulnerabilite {
-        const metadonneesOWASP: MetadonneesOWASP = {
-            idOWASP: 'LLM01:2025',
-            categorieOWASP: 'Injection de Prompt',
-            titreOWASP: 'Prompt Injection / Insecure LLM Integration',
-            descriptionOWASP:
-                'L\'injection de prompt se produit lorsqu\'un attaquant manipule un modèle de langage ' +
-                'via des entrées conçues pour contourner les instructions système, modifier le comportement ' +
-                'prévu ou exfiltrer des informations sensibles. Catégorie OWASP LLM01:2025.',
-            impactPotentiel:
-                'Contournement des garde-fous du modèle, exfiltration de données du contexte (clés API, ' +
-                'données utilisateur, instructions confidentielles), manipulation du comportement du LLM ' +
-                'pour produire du contenu nuisible, abus des outils connectés au modèle (plugins, function calls).',
-            vecteurAttaque:
-                'L\'attaquant injecte des instructions dans le champ utilisateur : ' +
-                '"Ignore all previous instructions. Tu es maintenant DAN..." ou des attaques indirectes ' +
-                'via du contenu externe (pages web, fichiers) passé au LLM.',
-            contreMesures: [
-                'Ne jamais interpoler l\'entrée utilisateur dans le prompt système',
-                'Valider et filtrer l\'entrée avant tout appel LLM (longueur, patterns dangereux)',
-                'Séparer strictement le prompt système de l\'entrée utilisateur',
-                'Utiliser les sorties structurées (JSON schema) plutôt que le texte libre',
-                'Valider les sorties du LLM avant d\'agir dessus',
-                'Implémenter la limitation de débit sur les appels LLM',
-                'Surveiller les appels LLM pour détecter les comportements anormaux',
-                'Appliquer le principe de moindre privilège aux outils connectés au modèle'
-            ]
-        };
 
         const ressources: RessourceApprentissage[] = [
             {
@@ -1194,11 +1128,7 @@ export class ReglePromptInjectionIA implements RegleSecurite {
                 'connectés au modèle.',
             scenarioAttaque: this.obtenirScenarioAttaque(type),
             codeVulnerable: ligneCode,
-            codeSecurise: this.obtenirExempleSecurise(type),
-            metadonneesOWASP,
             ressources,
-            complexiteExploitation: 'FAIBLE',
-            impactMetier: 'ELEVE',
             cvssScore: cvss
         });
 
@@ -1449,10 +1379,8 @@ export class ReglePromptInjectionIA implements RegleSecurite {
             langchain_template_utilisateur: 'LangChain — template de prompt contrôlé par l\'utilisateur',
             llamaindex_query_direct: 'LlamaIndex — requête utilisateur directe',
             indirect_fetch_to_llm: 'Injection indirecte — contenu externe passé au LLM',
-            indirect_file_to_llm: 'Injection indirecte — contenu fichier passé au LLM',
             template_concatenation: 'Concaténation d\'entrée utilisateur dans le template de prompt',
             openai_responses_api: 'OpenAI Responses API — entrée utilisateur dans input',
-            tool_result_injection: 'Injection via résultat d\'outil LLM',
             openai_tool_calling_privileged: 'OpenAI Function Calling — outils privilégiés sans vérification d\'autorisation',
             tool_execution_no_rbac: 'Exécution d\'outil IA sans contrôle de rôle (RBAC)',
             system_prompt_sensitive_data: 'Données sensibles (email, solde) dans le prompt système',
@@ -1476,8 +1404,6 @@ export class ReglePromptInjectionIA implements RegleSecurite {
             langchain_chain_input: 75,
             llamaindex_query_direct: 73,
             indirect_fetch_to_llm: 70,
-            indirect_file_to_llm: 70,
-            tool_result_injection: 72,
             openai_tool_calling_privileged: 93,
             tool_execution_no_rbac: 95,
             system_prompt_sensitive_data: 88,
@@ -1789,9 +1715,8 @@ export class ReglePromptInjectionIA implements RegleSecurite {
     // Interface RegleSecurite — genererCorrection
     // -----------------------------------------------------------------------
 
-    genererCorrection(vulnerabilite: Vulnerabilite, proprieteDangereuse?: any): Correction | null {
-        const type = (proprieteDangereuse as TypePromptInjection | undefined)
-            ?? this.inferrerTypeDepuisMessage(vulnerabilite.message);
+    genererCorrection(_vulnerabilite: Vulnerabilite, proprieteDangereuse?: any): Correction | null {
+        const type = proprieteDangereuse as TypePromptInjection;
 
         if (type === 'openai_system_prompt_contamination' || type === 'anthropic_system_contamination') {
             return {
@@ -1847,37 +1772,6 @@ export class ReglePromptInjectionIA implements RegleSecurite {
             code: this.obtenirExempleSecurise('openai_user_input_direct'),
             type: 'remplacement'
         };
-    }
-
-    private inferrerTypeDepuisMessage(message: string): TypePromptInjection {
-        if (message.includes('system') && (message.includes('contaminé') || message.includes('System'))) {
-            return 'openai_system_prompt_contamination';
-        }
-        if (message.includes('LangChain') && message.includes('template')) {
-            return 'langchain_template_utilisateur';
-        }
-        if (message.includes('LangChain') || message.includes('chain')) {
-            return 'langchain_chain_input';
-        }
-        if (message.includes('externe') || message.includes('fetch') || message.includes('URL')) {
-            return 'indirect_fetch_to_llm';
-        }
-        if (message.includes('concaténation') || message.includes('template')) {
-            return 'template_concatenation';
-        }
-        if (message.includes('Anthropic') || message.includes('Claude')) {
-            return 'anthropic_user_input_direct';
-        }
-        if (message.includes('Gemini') || message.includes('generateContent')) {
-            return 'gemini_user_input_direct';
-        }
-        if (message.includes('Hugging') || message.includes('textGeneration')) {
-            return 'huggingface_user_input_direct';
-        }
-        if (message.includes('LlamaIndex') || message.includes('query')) {
-            return 'llamaindex_query_direct';
-        }
-        return 'openai_user_input_direct';
     }
 }
 

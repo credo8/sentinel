@@ -1,11 +1,11 @@
 import * as t from '@babel/types';
+import { obtenirNomComplet, obtenirNomMethode } from './noms';
 import { 
     RegleSecurite, 
     Vulnerabilite, 
     Correction,
     Severite,
     creerVulnerabilite,
-    MetadonneesOWASP,
     RessourceApprentissage 
 } from '../types/Vulnerabilite';
 import { NoeudAvecContexte } from '../analyseur/ParseurAST';
@@ -15,7 +15,7 @@ import { ContexteAnalyse } from '../types/Vulnerabilite';
 /**
  * Types de XSS détectés
  */
-type TypeXSS = 'dom' | 'reflechi' | 'stocke' | 'base64' | 'javascript_url';
+type TypeXSS = 'dom' | 'stocke' | 'base64' | 'javascript_url';
 
 /**
  * Propriétés DOM dangereuses qui peuvent mener à du XSS
@@ -232,7 +232,7 @@ export class RegleXSS implements RegleSecurite {
         // parents[2] = la CallExpression elle-même
         const callParent = contexteNoeud.parents.find(p => t.isCallExpression(p));
         if (!callParent || !t.isCallExpression(callParent)) { return null; }
-        const nomMethode = this.obtenirNomMethode(callParent.callee);
+        const nomMethode = obtenirNomMethode(callParent.callee);
         const nomCourt = nomMethode.includes('.') ? nomMethode.split('.').pop()! : nomMethode;
         if (!methodesStockage.has(nomCourt)) { return null; }
 
@@ -252,7 +252,7 @@ export class RegleXSS implements RegleSecurite {
         contexteAnalyse: ContexteAnalyse
     ): Vulnerabilite[] {
         const vulnerabilites: Vulnerabilite[] = [];
-        const nomMethode = this.obtenirNomMethode(appel.callee);
+        const nomMethode = obtenirNomMethode(appel.callee);
 
         // eval() et setTimeout(texte) sont signalés par la règle d'injection de commande
         const html = /^writeln?$/.test(nomMethode) && this.estAppelDocument(appel.callee) ? appel.arguments[0]
@@ -397,7 +397,7 @@ export class RegleXSS implements RegleSecurite {
             return this.valeurEstSure(valeur.left, contexteNoeud) && this.valeurEstSure(valeur.right, contexteNoeud);
         }
         if (t.isCallExpression(valeur)) {
-            const nom = t.isMemberExpression(valeur.callee) ? this.obtenirNomCompletMembre(valeur.callee) : this.obtenirNomMethode(valeur.callee);
+            const nom = t.isMemberExpression(valeur.callee) ? obtenirNomComplet(valeur.callee) : obtenirNomMethode(valeur.callee);
             return nom === 'JSON.stringify' || /saniti[sz]|purif|escape|encode|nettoy|echapp/i.test(nom);
         }
         if (t.isIdentifier(valeur)) {
@@ -473,34 +473,6 @@ export class RegleXSS implements RegleSecurite {
         return null;
     }
 
-    private obtenirNomMethode(callee: t.Node): string {
-        if (t.isIdentifier(callee)) {
-            return callee.name;
-        }
-        if (t.isMemberExpression(callee) && t.isIdentifier(callee.property)) {
-            return callee.property.name;
-        }
-        return '';
-    }
-
-    private obtenirNomCompletMembre(membre: t.MemberExpression): string {
-        const parties: string[] = [];
-        let noeudCourant: t.Node = membre;
-        
-        while (t.isMemberExpression(noeudCourant)) {
-            if (t.isIdentifier(noeudCourant.property)) {
-                parties.unshift(noeudCourant.property.name);
-            }
-            noeudCourant = noeudCourant.object;
-        }
-        
-        if (t.isIdentifier(noeudCourant)) {
-            parties.unshift(noeudCourant.name);
-        }
-        
-        return parties.join('.');
-    }
-
     private obtenirValeurString(noeud: t.Node): string | null {
         if (t.isStringLiteral(noeud)) {
             return noeud.value;
@@ -523,7 +495,7 @@ export class RegleXSS implements RegleSecurite {
      */
     private estAppelDocument(callee: t.Node): boolean {
         if (t.isMemberExpression(callee)) {
-            const objet = this.obtenirNomCompletMembre(callee);
+            const objet = obtenirNomComplet(callee);
             return objet.startsWith('document.');
         }
         return false;
@@ -541,22 +513,6 @@ export class RegleXSS implements RegleSecurite {
         proprieteDangereuse: ProprieteDangereuse | null,
         severite: Severite = this.severiteParDefaut
     ): Vulnerabilite {
-        const metadonneesOWASP: MetadonneesOWASP = {
-            idOWASP: 'A03:2021',
-            categorieOWASP: 'Cross-Site Scripting (XSS)',
-            titreOWASP: 'Cross-Site Scripting',
-            descriptionOWASP: `XSS permet à un attaquant d'exécuter du JavaScript dans le navigateur de la victime, lui permettant de voler des sessions, défigurer des sites web ou rediriger l'utilisateur vers des sites malveillants.`,
-            impactPotentiel: 'Vol de session, défiguration de site, redirection malveillante, exécution de code arbitraire dans le navigateur',
-            vecteurAttaque: `L'attaquant injecte du JavaScript malveillant qui est exécuté par le navigateur de la victime`,
-            contreMesures: [
-                'Encoder toutes les sorties dynamiques',
-                'Utiliser des Content Security Policies (CSP)',
-                'Valider et sanitizer toutes les entrées',
-                'Utiliser des frameworks avec protection XSS intégrée',
-                'Éviter les méthodes DOM dangereuses (innerHTML, eval)',
-                'Mettre en place des headers de sécurité HTTP'
-            ]
-        };
 
         const ressources: RessourceApprentissage[] = [
             {
@@ -592,10 +548,7 @@ export class RegleXSS implements RegleSecurite {
             impactSecurite: 'Exécution de code arbitraire dans le navigateur des utilisateurs.',
             scenarioAttaque: this.obtenirScenarioAttaqueXSS(type),
             codeVulnerable,
-            metadonneesOWASP: metadonneesOWASP,
             ressources: ressources,
-            complexiteExploitation: 'FAIBLE',
-            impactMetier: 'ELEVE',
             cvssScore: type === 'dom' ? 7.5 : 6.5
         });
 
@@ -676,8 +629,6 @@ export class RegleXSS implements RegleSecurite {
         switch (type) {
             case 'dom':
                 return `XSS DOM-based: Le script malveillant est exécuté en modifiant l'environnement DOM du document.`;
-            case 'reflechi':
-                return 'XSS Réfléchi: Le script est inclus dans la requête HTTP et immédiatement retourné dans la réponse.';
             case 'stocke':
                 return 'XSS Stocké: Le script est stocké sur le serveur (base de données, fichiers) et servi à tous les utilisateurs.';
             case 'javascript_url':
@@ -696,8 +647,6 @@ export class RegleXSS implements RegleSecurite {
         switch (type) {
             case 'dom':
                 return 'Un attaquant injecte <script>alert(\'XSS\')</script> via un paramètre URL qui est utilisé avec innerHTML.';
-            case 'reflechi':
-                return 'Un attaquant envoie un lien contenant <script>stealCookies()</script> dans un paramètre, qui est réfléchi dans la réponse.';
             case 'stocke':
                 return 'Un attaquant poste un commentaire contenant du JavaScript qui est stocké et affiché à tous les utilisateurs.';
             case 'javascript_url':

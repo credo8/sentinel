@@ -1,11 +1,11 @@
 import * as t from '@babel/types';
+import { obtenirNomComplet } from './noms';
 import {
     RegleSecurite,
     Vulnerabilite,
     Correction,
     Severite,
     creerVulnerabilite,
-    MetadonneesOWASP,
     RessourceApprentissage
 } from '../types/Vulnerabilite';
 import { NoeudAvecContexte } from '../analyseur/ParseurAST';
@@ -162,7 +162,7 @@ export class RegleCryptoFaible implements RegleSecurite {
         contexteAnalyse: ContexteAnalyse
     ): Vulnerabilite[] {
         const vulnerabilites: Vulnerabilite[] = [];
-        const nomMethode = this.obtenirNomCompletAppel(appel.callee);
+        const nomMethode = obtenirNomComplet(appel.callee);
         const nomCourt = nomMethode.includes('.') ? nomMethode.split('.').pop()! : nomMethode;
 
         // -----------------------------------------------------------------------
@@ -338,7 +338,7 @@ export class RegleCryptoFaible implements RegleSecurite {
         contexteNoeud: NoeudAvecContexte,
         contexteAnalyse: ContexteAnalyse
     ): Vulnerabilite | null {
-        const nomMethode = this.obtenirNomCompletAppel(appel.callee);
+        const nomMethode = obtenirNomComplet(appel.callee);
 
         // Buffer.from('0000000000000000') — IV statique
         if (nomMethode === 'Buffer.from' && appel.arguments.length > 0) {
@@ -429,7 +429,7 @@ export class RegleCryptoFaible implements RegleSecurite {
             }
             // Si le parent est un appel à createCipheriv et le nœud est le 3ème arg
             if (t.isCallExpression(parent)) {
-                const nom = this.obtenirNomCompletAppel(parent.callee);
+                const nom = obtenirNomComplet(parent.callee);
                 if (nom.includes('createCipheriv') || nom.includes('createDecipheriv')) { return true; }
             }
         }
@@ -444,7 +444,7 @@ export class RegleCryptoFaible implements RegleSecurite {
                 if (/key|cle|secret|cipher|encrypt|decrypt|aes|hmac/i.test(parent.id.name)) { return true; }
             }
             if (t.isCallExpression(parent)) {
-                const nom = this.obtenirNomCompletAppel(parent.callee);
+                const nom = obtenirNomComplet(parent.callee);
                 if (
                     nom.includes('createCipheriv') ||
                     nom.includes('createHmac') ||
@@ -544,28 +544,6 @@ export class RegleCryptoFaible implements RegleSecurite {
     }
 
     // ===========================================================================
-    // Utilitaires AST
-    // ===========================================================================
-
-    private obtenirNomCompletMembre(membre: t.MemberExpression): string {
-        const parties: string[] = [];
-        let courant: t.Node = membre;
-        while (t.isMemberExpression(courant)) {
-            if (t.isIdentifier(courant.property)) { parties.unshift(courant.property.name); }
-            else if (t.isStringLiteral(courant.property)) { parties.unshift(courant.property.value); }
-            courant = courant.object;
-        }
-        if (t.isIdentifier(courant)) { parties.unshift(courant.name); }
-        return parties.join('.');
-    }
-
-    private obtenirNomCompletAppel(callee: t.Node): string {
-        if (t.isIdentifier(callee)) { return callee.name; }
-        if (t.isMemberExpression(callee)) { return this.obtenirNomCompletMembre(callee); }
-        return '';
-    }
-
-    // ===========================================================================
     // Construction de la vulnérabilité
     // ===========================================================================
 
@@ -577,32 +555,6 @@ export class RegleCryptoFaible implements RegleSecurite {
         message: string,
         parametres: Record<string, unknown>
     ): Vulnerabilite {
-        const metadonneesOWASP: MetadonneesOWASP = {
-            idOWASP: 'A02:2021',
-            categorieOWASP: 'Cryptographic Failures',
-            titreOWASP: 'Défaillances cryptographiques',
-            descriptionOWASP:
-                'Les défaillances cryptographiques surviennent lorsque des algorithmes faibles, ' +
-                'des configurations incorrectes ou un aléatoire non sécurisé sont utilisés pour ' +
-                'protéger des données sensibles. Cela expose les données à des attaques de force ' +
-                'brute, de collision ou de prédiction.',
-            impactPotentiel:
-                'Déchiffrement de données sensibles, récupération de mots de passe hashés via rainbow tables, ' +
-                'falsification de signatures, contournement d\'authentification, ' +
-                'prédiction de jetons de session ou de CSRF',
-            vecteurAttaque:
-                'Un attaquant obtenant la base de données peut casser les hash MD5/SHA-1 en quelques minutes ' +
-                'avec des rainbow tables ou des GPU. Un IV statique permet les attaques par blocs connus.',
-            contreMesures: [
-                'Utiliser bcrypt (coût >= 12) ou argon2id pour les mots de passe',
-                'Utiliser AES-256-GCM avec un IV aléatoire de 16 octets pour le chiffrement',
-                'Utiliser crypto.randomBytes(32) pour les clés et crypto.randomBytes(16) pour les IV',
-                'Utiliser crypto.randomInt() ou crypto.randomUUID() pour les tokens sécurisés',
-                'Clés RSA >= 2048 bits (recommandé 4096 bits)',
-                'Ne jamais coder les clés en dur dans le code source — utiliser les variables d\'environnement',
-                'Migrer de createCipher() vers createCipheriv() avec un IV généré aléatoirement'
-            ]
-        };
 
         const ressources: RessourceApprentissage[] = [
             {
@@ -647,11 +599,7 @@ export class RegleCryptoFaible implements RegleSecurite {
             scenarioAttaque: this.obtenirScenarioAttaque(type, parametres),
             contexteCode: ligneCode,
             codeVulnerable: ligneCode,
-            codeSecurise: this.obtenirExempleSecurise(type),
-            metadonneesOWASP,
             ressources,
-            complexiteExploitation: type === 'algorithme_hash_faible' ? 'FAIBLE' : 'MOYENNE',
-            impactMetier: 'ELEVE',
             cvssScore: cvss
         });
 
@@ -884,99 +832,6 @@ export class RegleCryptoFaible implements RegleSecurite {
                 );
             default:
                 return 'Exploitation de la faiblesse cryptographique pour compromettre la confidentialité des données.';
-        }
-    }
-
-    private obtenirExempleSecurise(type: TypeCryptoFaible): string {
-        switch (type) {
-            case 'algorithme_hash_faible':
-                return [
-                    "import crypto from 'crypto';",
-                    '',
-                    'const hash = crypto.createHash(\'sha256\').update(données).digest(\'hex\');',
-                    '',
-                    'const hmac = crypto.createHmac(\'sha256\', clé).update(données).digest(\'hex\');'
-                ].join('\n');
-            case 'hash_mdp_brut':
-                return [
-                    "import argon2 from 'argon2';",
-                    '',
-                    'const hash = await argon2.hash(motDePasse, {',
-                    '    type: argon2.argon2id,',
-                    '    memoryCost: 65536,',
-                    '    timeCost: 3,',
-                    '    parallelism: 4',
-                    '});',
-                    '',
-                    'const valide = await argon2.verify(hash, motDePasseSaisi);'
-                ].join('\n');
-            case 'chiffrement_symetrique_faible':
-            case 'mode_ecb':
-            case 'createcipher_deprecated':
-            case 'iv_court_ou_statique':
-                return [
-                    "import crypto from 'crypto';",
-                    '',
-                    'function chiffrer(texteClairBuf: Buffer, clé: Buffer): { texteChiffré: Buffer; iv: Buffer; tag: Buffer } {',
-                    '    const iv = crypto.randomBytes(16);',
-                    '    const cipher = crypto.createCipheriv(\'aes-256-gcm\', clé, iv);',
-                    '    const chiffré = Buffer.concat([cipher.update(texteClairBuf), cipher.final()]);',
-                    '    const tag = cipher.getAuthTag();',
-                    '    return { texteChiffré: chiffré, iv, tag };',
-                    '}',
-                    '',
-                    'function déchiffrer(chiffré: Buffer, clé: Buffer, iv: Buffer, tag: Buffer): Buffer {',
-                    '    const decipher = crypto.createDecipheriv(\'aes-256-gcm\', clé, iv);',
-                    '    decipher.setAuthTag(tag);',
-                    '    return Buffer.concat([decipher.update(chiffré), decipher.final()]);',
-                    '}',
-                    '',
-                    'const clé = crypto.randomBytes(32);'
-                ].join('\n');
-            case 'aleatoire_non_cryptographique':
-                return [
-                    "import crypto from 'crypto';",
-                    '',
-                    'const token = crypto.randomBytes(32).toString(\'hex\');',
-                    '',
-                    'const uuid = crypto.randomUUID();',
-                    '',
-                    'const otp = crypto.randomInt(100000, 999999);'
-                ].join('\n');
-            case 'cle_rsa_courte':
-                return [
-                    "import crypto from 'crypto';",
-                    '',
-                    'const { publicKey, privateKey } = crypto.generateKeyPairSync(\'rsa\', {',
-                    '    modulusLength: 4096,',
-                    '    publicKeyEncoding: { type: \'spki\', format: \'pem\' },',
-                    '    privateKeyEncoding: { type: \'pkcs8\', format: \'pem\' }',
-                    '});',
-                    '',
-                    'const { publicKey: pubEC, privateKey: privEC } = crypto.generateKeyPairSync(\'ec\', {',
-                    '    namedCurve: \'P-384\'',
-                    '});'
-                ].join('\n');
-            case 'bcrypt_facteur_faible':
-                return [
-                    "import bcrypt from 'bcrypt';",
-                    '',
-                    'const ROUNDS = 12;',
-                    'const hash = await bcrypt.hash(motDePasse, ROUNDS);',
-                    '',
-                    'const valide = await bcrypt.compare(motDePasseSaisi, hash);'
-                ].join('\n');
-            case 'cle_codee_en_dur':
-                return [
-                    'const clé = Buffer.from(process.env.ENCRYPTION_KEY!, \'hex\');',
-                    'if (!clé || clé.length !== 32) {',
-                    '    throw new Error(\'Variable d\'environnement ENCRYPTION_KEY manquante ou invalide\');',
-                    '}'
-                ].join('\n');
-            default:
-                return [
-                    "import crypto from 'crypto';"
-                ].join('\n');
         }
     }
 

@@ -1,11 +1,11 @@
 import * as t from '@babel/types';
+import { obtenirNomComplet } from './noms';
 import {
     RegleSecurite,
     Vulnerabilite,
     Correction,
     Severite,
     creerVulnerabilite,
-    MetadonneesOWASP,
     RessourceApprentissage
 } from '../types/Vulnerabilite';
 import { NoeudAvecContexte } from '../analyseur/ParseurAST';
@@ -21,9 +21,7 @@ type TypeSSRF =
     | 'dns_rebinding'
     | 'websocket'
     | 'headless_browser'
-    | 'curl_commande'
-    | 'socket_brut'
-    | 'entite_xml_externe';
+    | 'socket_brut';
 
 /**
  * Représente un sink HTTP/réseau détecté
@@ -180,7 +178,7 @@ export class RegleSSRF implements RegleSecurite {
         contexteAnalyse: ContexteAnalyse
     ): Vulnerabilite[] {
         const vulnerabilites: Vulnerabilite[] = [];
-        const nomMethode = this.obtenirNomCompletAppel(appel.callee);
+        const nomMethode = obtenirNomComplet(appel.callee);
 
         // Recherche du sink correspondant
         const sink = this.trouverSink(nomMethode);
@@ -282,35 +280,10 @@ export class RegleSSRF implements RegleSecurite {
         if (contexteNoeud.parents.length === 0) { return false; }
         const parentImmédiat = contexteNoeud.parents[0];
         if (t.isCallExpression(parentImmédiat)) {
-            const nom = this.obtenirNomCompletAppel(parentImmédiat.callee);
+            const nom = obtenirNomComplet(parentImmédiat.callee);
             if (this.trouverSink(nom) !== null) { return true; }
         }
         return false;
-    }
-
-    // ===========================================================================
-    // Utilitaires de résolution de noms AST
-    // ===========================================================================
-
-    private obtenirNomCompletMembre(membre: t.MemberExpression): string {
-        const parties: string[] = [];
-        let courant: t.Node = membre;
-        while (t.isMemberExpression(courant)) {
-            if (t.isIdentifier(courant.property)) {
-                parties.unshift(courant.property.name);
-            } else if (t.isStringLiteral(courant.property)) {
-                parties.unshift(courant.property.value);
-            }
-            courant = courant.object;
-        }
-        if (t.isIdentifier(courant)) { parties.unshift(courant.name); }
-        return parties.join('.');
-    }
-
-    private obtenirNomCompletAppel(callee: t.Node): string {
-        if (t.isIdentifier(callee)) { return callee.name; }
-        if (t.isMemberExpression(callee)) { return this.obtenirNomCompletMembre(callee); }
-        return '';
     }
 
     private trouverSink(nom: string): SinkHttp | null {
@@ -344,32 +317,6 @@ export class RegleSSRF implements RegleSecurite {
         contexteAnalyse: ContexteAnalyse,
         message: string
     ): Vulnerabilite {
-        const metadonneesOWASP: MetadonneesOWASP = {
-            idOWASP: 'A10:2021',
-            categorieOWASP: 'Server-Side Request Forgery (SSRF)',
-            titreOWASP: 'Falsification de requête côté serveur',
-            descriptionOWASP:
-                'Le SSRF survient lorsqu\'une application web récupère une ressource distante ' +
-                'sans valider l\'URL fournie par l\'utilisateur. Un attaquant peut forcer le serveur ' +
-                'à envoyer des requêtes vers des destinations arbitraires, même derrière des pare-feux ' +
-                'ou des contrôles d\'accès réseau.',
-            impactPotentiel:
-                'Accès aux services internes, vol de jetons d\'identité cloud (AWS IMDSv1 : 169.254.169.254), ' +
-                'scan de ports réseau internes, exfiltration de données, pivot vers d\'autres systèmes, ' +
-                'lecture de métadonnées Alibaba Cloud (100.100.100.200)',
-            vecteurAttaque:
-                'L\'attaquant soumet une URL pointant vers 169.254.169.254/latest/meta-data/ (métadonnées AWS), ' +
-                'localhost:6379 (Redis interne), ou un service d\'administration sur le réseau privé (10.x.x.x)',
-            contreMesures: [
-                'Implémenter une liste d\'autorisation (allowlist) de domaines/URLs permis',
-                'Valider et filtrer les adresses IP privées et localhost avant toute requête HTTP',
-                'Utiliser le package ssrf-filter pour une protection automatique et complète',
-                'Désactiver le suivi des redirections HTTP ou les revalider à chaque saut',
-                'Isoler le service HTTP dans un réseau dédié sans accès aux services internes',
-                'Utiliser AWS IMDSv2 pour protéger les métadonnées d\'instance contre le SSRF',
-                'Journaliser et alerter sur toute requête vers des plages IP non attendues'
-            ]
-        };
 
         const ressources: RessourceApprentissage[] = [
             {
@@ -418,11 +365,7 @@ export class RegleSSRF implements RegleSecurite {
             scenarioAttaque: this.obtenirScenarioAttaque(sink.type),
             contexteCode: ligneCode,
             codeVulnerable: ligneCode,
-            codeSecurise: this.obtenirExempleSecurise(sink.type),
-            metadonneesOWASP,
             ressources,
-            complexiteExploitation: 'FAIBLE',
-            impactMetier: 'ELEVE',
             cvssScore: sink.severite === 'critique' ? 9.0 : 7.5
         });
 
@@ -474,23 +417,11 @@ export class RegleSSRF implements RegleSecurite {
                     '"file:///etc/passwd", "http://192.168.1.1/admin" ou des URLs de services internes ' +
                     'pour récupérer leur contenu dans les captures d\'écran ou les logs.'
                 );
-            case 'curl_commande':
-                return (
-                    'L\'outil curl est invoqué via exec/spawn avec une URL utilisateur. ' +
-                    'En plus du risque SSRF classique, cela ouvre simultanément une vulnérabilité ' +
-                    'd\'injection de commandes OS (ex: "http://x.com"; cat /etc/passwd).'
-                );
             case 'socket_brut':
                 return (
                     'Un socket TCP brut se connecte à un hôte et port contrôlés par l\'utilisateur, ' +
                     'permettant des connexions directes vers n\'importe quel service interne TCP : ' +
                     'Redis (6379), Memcached (11211), Elasticsearch (9200), RabbitMQ (5672).'
-                );
-            case 'entite_xml_externe':
-                return (
-                    'L\'activation des entités XML externes (XXE) dans le parseur XML permet à un ' +
-                    'attaquant d\'inclure des ressources locales (file:///etc/passwd) ou distantes ' +
-                    'via des entités DOCTYPE, combinant XXE et SSRF.'
                 );
             default:
                 return 'Requête réseau côté serveur construite avec des données utilisateur non validées.';
@@ -537,52 +468,6 @@ export class RegleSSRF implements RegleSecurite {
                     '(169.254.169.254, localhost, 10.0.0.0/8) pour accéder à des services ' +
                     'non exposés publiquement via le serveur compromis.'
                 );
-        }
-    }
-
-    private obtenirExempleSecurise(type: TypeSSRF): string {
-        switch (type) {
-            case 'requete_http_directe':
-            case 'construction_url':
-                return [
-                    "import ssrfFilter from 'ssrf-filter';",
-                    '',
-                    'async function requêteHTTPSécurisée(urlBrute: string) {',
-                    '    const urlValidée = await ssrfFilter.url(urlBrute);',
-                    '    return fetch(urlValidée);',
-                    '}',
-                    '',
-                    "const DOMAINES_AUTORISES = new Set(['api.partenaire.com', 'cdn.monsite.com']);",
-                    'function validerDomaine(urlBrute: string): URL {',
-                    '    const url = new URL(urlBrute);',
-                    '    if (!DOMAINES_AUTORISES.has(url.hostname)) {',
-                    '        throw new Error(`Domaine non autorisé : ${url.hostname}`);',
-                    '    }',
-                    '    return url;',
-                    '}'
-                ].join('\n');
-            case 'dns_rebinding':
-                return [
-                    "import dns from 'dns/promises';",
-                    "import ipRangeCheck from 'ip-range-check';",
-                    '',
-                    'const PLAGES_BLOQUEES = [',
-                    "    '127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12',",
-                    "    '192.168.0.0/16', '169.254.0.0/16', '::1/128'",
-                    '];',
-                    '',
-                    'async function validerHôteSécurisé(hostname: string): Promise<void> {',
-                    '    const { address } = await dns.lookup(hostname);',
-                    '    if (ipRangeCheck(address, PLAGES_BLOQUEES)) {',
-                    '        throw new Error(`Adresse IP privée bloquée : ${address}`);',
-                    '    }',
-                    '}'
-                ].join('\n');
-            default:
-                return [
-                    "import ssrfFilter from 'ssrf-filter';",
-                    "const urlSécurisée = await ssrfFilter.url(req.body.url);"
-                ].join('\n');
         }
     }
 

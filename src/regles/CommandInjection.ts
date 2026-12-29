@@ -1,11 +1,11 @@
 import * as t from '@babel/types';
+import { obtenirNomComplet, obtenirNomMethode } from './noms';
 import {
     RegleSecurite,
     Vulnerabilite,
     Correction,
     Severite,
     creerVulnerabilite,
-    MetadonneesOWASP,
     RessourceApprentissage
 } from '../types/Vulnerabilite';
 import { NoeudAvecContexte } from '../analyseur/ParseurAST';
@@ -251,8 +251,8 @@ export class RegleCommandInjection implements RegleSecurite {
         }
 
         const appel = noeud as t.CallExpression;
-        const nomComplet = this.obtenirNomCompletAppel(appel.callee);
-        const nomMethode = this.obtenirNomMethode(appel.callee);
+        const nomComplet = obtenirNomComplet(appel.callee);
+        const nomMethode = obtenirNomMethode(appel.callee);
 
         // --- eval(), Function(), setTimeout/setInterval avec string ---
         const vulnEval = this.analyserEvalEtEquivalents(appel, nomMethode, nomComplet, contexteNoeud, contexteAnalyse);
@@ -404,7 +404,7 @@ export class RegleCommandInjection implements RegleSecurite {
         if (!t.isCallExpression(appel.callee)) { return null; }
 
         const appelInterieur = appel.callee as t.CallExpression;
-        const nomInterieur = this.obtenirNomMethode(appelInterieur.callee);
+        const nomInterieur = obtenirNomMethode(appelInterieur.callee);
 
         if (nomInterieur !== 'promisify') { return null; }
 
@@ -415,7 +415,7 @@ export class RegleCommandInjection implements RegleSecurite {
 
         const nomFonctionWrappee = t.isIdentifier(argPromisify)
             ? argPromisify.name.toLowerCase()
-            : this.obtenirNomCompletAppel(argPromisify).toLowerCase();
+            : obtenirNomComplet(argPromisify).toLowerCase();
 
         if (!['exec', 'execsync', 'spawn', 'spawnsync'].some(s => nomFonctionWrappee.includes(s))) {
             return null;
@@ -622,31 +622,6 @@ export class RegleCommandInjection implements RegleSecurite {
         contexteNoeud: NoeudAvecContexte,
         contexteAnalyse: ContexteAnalyse
     ): Vulnerabilite {
-        const metadonneesOWASP: MetadonneesOWASP = {
-            idOWASP: 'A03:2021',
-            categorieOWASP: 'Injection',
-            titreOWASP: 'OS Command Injection',
-            descriptionOWASP:
-                'Une injection de commande permet à un attaquant d\'exécuter des commandes arbitraires ' +
-                'sur le système d\'exploitation hôte. Cette vulnérabilité survient quand des données ' +
-                'non fiables sont incluses dans une commande système sans neutralisation appropriée.',
-            impactPotentiel:
-                'Exécution de code arbitraire sur le serveur (RCE), compromission totale du système, ' +
-                'exfiltration de données, déploiement de malwares, pivotement réseau, ' +
-                'déni de service, destruction de données.',
-            vecteurAttaque:
-                'L\'attaquant insère des métacaractères shell (; | & ` $() && ||) dans une entrée ' +
-                'utilisateur qui est ensuite concaténée dans une commande système. ' +
-                'Exemple : "ls " + req.query.dir → "ls ; cat /etc/passwd".',
-            contreMesures: [
-                'Utiliser spawn() avec un tableau d\'arguments séparés (jamais shell: true avec entrée utilisateur)',
-                'Maintenir une liste blanche (whitelist) des commandes et arguments autorisés',
-                'Éviter d\'exécuter des commandes shell — utiliser des alternatives Node.js natives',
-                'Ne jamais concaténer ou interpoler des entrées utilisateur dans des commandes',
-                'Utiliser shellEscape() si l\'exécution shell est absolument nécessaire',
-                'Appliquer le principe de moindre privilège pour le processus Node.js'
-            ]
-        };
 
         const ressources: RessourceApprentissage[] = [
             {
@@ -690,10 +665,7 @@ export class RegleCommandInjection implements RegleSecurite {
                 'ou l\'installation de portes dérobées.',
             scenarioAttaque: this.obtenirScenarioAttaque(type),
             codeVulnerable,
-            metadonneesOWASP,
             ressources,
-            complexiteExploitation: 'FAIBLE',
-            impactMetier: 'ELEVE',
             cvssScore: severite === 'CRITIQUE' ? 9.8 : 8.1
         });
 
@@ -819,37 +791,6 @@ export class RegleCommandInjection implements RegleSecurite {
         }
 
         return alternatives;
-    }
-
-    // -------------------------------------------------------------------------
-    // Utilitaires
-    // -------------------------------------------------------------------------
-
-    private obtenirNomMethode(callee: t.Node): string {
-        if (t.isIdentifier(callee)) { return callee.name; }
-        if (t.isMemberExpression(callee) && t.isIdentifier(callee.property)) {
-            return callee.property.name;
-        }
-        return '';
-    }
-
-    private obtenirNomCompletAppel(callee: t.Node): string {
-        if (t.isIdentifier(callee)) { return callee.name; }
-        if (t.isMemberExpression(callee)) { return this.obtenirNomCompletMembre(callee); }
-        return '';
-    }
-
-    private obtenirNomCompletMembre(membre: t.MemberExpression): string {
-        const parties: string[] = [];
-        let courant: t.Node = membre;
-        while (t.isMemberExpression(courant)) {
-            if (t.isIdentifier(courant.property)) {
-                parties.unshift(courant.property.name);
-            }
-            courant = courant.object;
-        }
-        if (t.isIdentifier(courant)) { parties.unshift(courant.name); }
-        return parties.join('.');
     }
 
     private extraireCodeLigne(contenu: string, ligne: number): string {

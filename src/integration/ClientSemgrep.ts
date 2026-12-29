@@ -8,7 +8,6 @@ import {
     Vulnerabilite,
     Severite,
     creerVulnerabilite,
-    MetadonneesOWASP,
     RessourceApprentissage
 } from '../types/Vulnerabilite';
 
@@ -449,20 +448,6 @@ export class ClientSemgrep {
         fichierPath: string,
         severite: Severite
     ): Vulnerabilite {
-        let metadonneesOWASP: MetadonneesOWASP | undefined;
-        const owasp = result.extra.metadata?.owasp?.[0];
-        if (owasp) {
-            metadonneesOWASP = {
-                idOWASP: owasp,
-                categorieOWASP: this.mapperCategorieOWASP(owasp),
-                titreOWASP: regle.nom,
-                descriptionOWASP: result.extra.message,
-                impactPotentiel: 'Impact securite non specifie',
-                vecteurAttaque: 'Vecteur attaque non specifie',
-                contreMesures: ['Consulter la documentation Semgrep']
-            };
-        }
-
         const ressources: RessourceApprentissage[] = (result.extra.metadata?.references || []).slice(0, 3).map((url) => ({
             titre: `Reference: ${url.substring(0, 60)}`,
             url,
@@ -485,10 +470,7 @@ export class ClientSemgrep {
             impactSecurite: this.genererImpactSemgrep(regle, result),
             scenarioAttaque: this.genererScenarioSemgrep(regle, result),
             codeVulnerable: result.extra.lines,
-            metadonneesOWASP,
             ressources: ressources.length > 0 ? ressources : undefined,
-            complexiteExploitation: 'MOYENNE',
-            impactMetier: 'MOYEN'
         });
 
         vuln.correction = this.genererCorrectionSemgrep(regle, result);
@@ -614,23 +596,6 @@ export class ClientSemgrep {
 
     private correctionSqlDepuisLigne(_ligne: string): string {
         return "db.query('SELECT * FROM users WHERE id = ?', [userId]);";
-    }
-
-    private mapperCategorieOWASP(idOWASP: string): string {
-        const mapping: Record<string, string> = {
-            A01: 'Controle acces defaillant',
-            A02: 'Defaillances cryptographiques',
-            A03: 'Injection',
-            A04: 'Conception non securisee',
-            A05: 'Configuration securite incorrecte',
-            A06: 'Composants vulnerables',
-            A07: 'Authentification defaillante',
-            A08: 'Integrite donnees/logiciels',
-            A09: 'Journalisation et surveillance',
-            A10: 'SSRF'
-        };
-
-        return mapping[idOWASP.substring(0, 3)] || 'Inconnue';
     }
 
     private filtrerParSeverite(severite: Severite): boolean {

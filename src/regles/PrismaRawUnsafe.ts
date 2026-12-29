@@ -1,9 +1,9 @@
 import * as t from '@babel/types';
+import { obtenirNomComplet, obtenirNomMethode } from './noms';
 import {
     ContexteAnalyse,
     Correction,
     creerVulnerabilite,
-    MetadonneesOWASP,
     RessourceApprentissage,
     RegleSecurite,
     Severite,
@@ -26,8 +26,7 @@ type TypePrismaVuln =
     | 'executeRawUnsafe_template'
     | 'queryRawUnsafe_concat'
     | 'prisma_raw_call'
-    | 'dynamic_model_access'
-    | 'executeRaw_with_prisma_raw';
+    | 'dynamic_model_access';
 
 interface PatternMethodeDangereuse {
     methode: string;
@@ -153,7 +152,7 @@ export class ReglePrismaRawUnsafe implements RegleSecurite {
         contexteNoeud: NoeudAvecContexte,
         contexteAnalyse: ContexteAnalyse
     ): Vulnerabilite[] {
-        const nomMethode = this.obtenirNomMethode(appel.callee);
+        const nomMethode = obtenirNomMethode(appel.callee);
         const patternTrouve = this.methodesDangereuses.find(p => p.methode === nomMethode);
         const requete = appel.arguments[0];
         if (!patternTrouve || !requete || estConstante(requete, contexteNoeud)) { return []; }
@@ -186,7 +185,7 @@ export class ReglePrismaRawUnsafe implements RegleSecurite {
         contexteNoeud: NoeudAvecContexte,
         contexteAnalyse: ContexteAnalyse
     ): Vulnerabilite | null {
-        const nomMethode = this.obtenirNomMethode(appel.callee);
+        const nomMethode = obtenirNomMethode(appel.callee);
         const nomObjet = this.obtenirNomObjet(appel.callee);
 
         if (nomMethode !== 'raw' || nomObjet !== 'Prisma') {
@@ -253,7 +252,7 @@ export class ReglePrismaRawUnsafe implements RegleSecurite {
         } else if (t.isStringLiteral(cle)) {
             nomCle = cle.value;
         } else if (t.isMemberExpression(cle)) {
-            nomCle = this.obtenirNomComplet(cle);
+            nomCle = obtenirNomComplet(cle);
         }
 
         if (!nomCle) {
@@ -261,7 +260,7 @@ export class ReglePrismaRawUnsafe implements RegleSecurite {
         }
 
         if (estEntreeUtilisateur(cle, contexteNoeud)) {
-            const nomMethodeORM = this.obtenirNomMethode(callee);
+            const nomMethodeORM = obtenirNomMethode(callee);
             return this.creerVulnerabiliteInterne(
                 appel, 'dynamic_model_access', contexteNoeud, contexteAnalyse,
                 `Accès dynamique au modèle Prisma via '${nomInstance}[${nomCle}].${nomMethodeORM}()' — ` +
@@ -282,46 +281,9 @@ export class ReglePrismaRawUnsafe implements RegleSecurite {
         return patternsInstance.some(p => p.test(nom));
     }
 
-    // -----------------------------------------------------------------------
-    // Helpers AST
-    // -----------------------------------------------------------------------
-
-    private obtenirNomMethode(callee: t.Node): string {
-        if (t.isIdentifier(callee)) {
-            return callee.name;
-        }
-        if (t.isMemberExpression(callee) && t.isIdentifier(callee.property)) {
-            return callee.property.name;
-        }
-        return '';
-    }
-
     private obtenirNomObjet(callee: t.Node): string {
         if (t.isMemberExpression(callee) && t.isIdentifier(callee.object)) {
             return callee.object.name;
-        }
-        return '';
-    }
-
-    private obtenirNomComplet(noeud: t.Node): string {
-        if (t.isIdentifier(noeud)) {
-            return noeud.name;
-        }
-        if (t.isMemberExpression(noeud)) {
-            const parties: string[] = [];
-            let courant: t.Node = noeud;
-            while (t.isMemberExpression(courant)) {
-                if (t.isIdentifier(courant.property)) {
-                    parties.unshift(courant.property.name);
-                } else if (t.isStringLiteral(courant.property)) {
-                    parties.unshift(courant.property.value);
-                }
-                courant = courant.object;
-            }
-            if (t.isIdentifier(courant)) {
-                parties.unshift(courant.name);
-            }
-            return parties.join('.');
         }
         return '';
     }
@@ -339,32 +301,6 @@ export class ReglePrismaRawUnsafe implements RegleSecurite {
         severite: Severite,
         cvss: number
     ): Vulnerabilite {
-        const metadonneesOWASP: MetadonneesOWASP = {
-            idOWASP: 'A03:2021',
-            categorieOWASP: 'Injection',
-            titreOWASP: 'Injection SQL via Prisma Raw',
-            descriptionOWASP:
-                'L\'injection SQL permet à un attaquant de manipuler les requêtes envoyées ' +
-                'à la base de données. Prisma propose des méthodes "Raw Unsafe" qui n\'appliquent ' +
-                'aucun échappement automatique. Passer des données utilisateur dans ces méthodes ' +
-                'expose directement la base de données à une injection SQL.',
-            impactPotentiel:
-                'Extraction complète de la base de données, modification ou suppression de données, ' +
-                'contournement de l\'authentification, exécution de commandes système (via ' +
-                'xp_cmdshell sur MSSQL, COPY sur PostgreSQL, ou LOAD_FILE sur MySQL).',
-            vecteurAttaque:
-                'L\'attaquant envoie une charge utile SQL (ex: \' OR 1=1 --) dans un paramètre ' +
-                'HTTP qui est interpolé directement dans la requête Prisma raw, sans paramétisation.',
-            contreMesures: [
-                'Utiliser prisma.$queryRaw avec tagged template literals (SQL paramétré)',
-                'Utiliser prisma.$executeRaw avec tagged template literals',
-                'Préférer les méthodes ORM Prisma (findMany, create, update) au SQL brut',
-                'Ne jamais interpoler de données utilisateur dans une chaîne SQL',
-                'N\'utiliser Prisma.raw() qu\'avec des valeurs statiques de liste blanche',
-                'Valider et lister en blanc les noms de tables/colonnes si le SQL dynamique est inévitable',
-                'Appliquer le principe de moindre privilège sur le compte de base de données'
-            ]
-        };
 
         const ressources: RessourceApprentissage[] = [
             {
@@ -408,11 +344,7 @@ export class ReglePrismaRawUnsafe implements RegleSecurite {
                 'du SGBD, d\'exécution de commandes système.',
             scenarioAttaque: this.obtenirScenarioAttaque(type),
             codeVulnerable: ligneCode,
-            codeSecurise: this.obtenirExempleSecurise(type),
-            metadonneesOWASP,
             ressources,
-            complexiteExploitation: 'FAIBLE',
-            impactMetier: 'ELEVE',
             cvssScore: cvss
         });
 
@@ -548,7 +480,6 @@ export class ReglePrismaRawUnsafe implements RegleSecurite {
             queryRawUnsafe_concat: '$queryRawUnsafe avec concaténation de chaînes',
             prisma_raw_call: 'Prisma.raw() avec valeur dynamique',
             dynamic_model_access: 'Accès dynamique au modèle Prisma par clé utilisateur',
-            executeRaw_with_prisma_raw: '$executeRaw/$queryRaw avec Prisma.raw() imbriqué'
         };
         return libelles[type] ?? type;
     }
@@ -562,7 +493,6 @@ export class ReglePrismaRawUnsafe implements RegleSecurite {
             queryRawUnsafe_concat: 90,
             prisma_raw_call: 88,
             dynamic_model_access: 80,
-            executeRaw_with_prisma_raw: 93
         };
         return confiances[type] ?? 80;
     }
@@ -601,12 +531,6 @@ export class ReglePrismaRawUnsafe implements RegleSecurite {
                     'provient de l\'entrée utilisateur. Même sans SQL brut, cela peut conduire à une ' +
                     'exfiltration non autorisée de données sensibles.';
 
-            case 'executeRaw_with_prisma_raw':
-                return '$queryRaw et $executeRaw utilisés avec des tagged template literals sont normalement ' +
-                    'sécurisés : Prisma paramétrise automatiquement les expressions ${...}. Cependant, ' +
-                    'utiliser Prisma.raw() à l\'intérieur du template annule cette protection pour le ' +
-                    'fragment concerné, créant une fenêtre d\'injection SQL.';
-
             default:
                 return 'Utilisation dangereuse des API Prisma Raw avec des données potentiellement ' +
                     'contrôlées par l\'utilisateur. Une injection SQL est possible.';
@@ -640,11 +564,6 @@ export class ReglePrismaRawUnsafe implements RegleSecurite {
                 return 'L\'attaquant envoie GET /data?model=User pour accéder à la table User, ' +
                     'puis ?model=Session pour voler des tokens de session actifs, ' +
                     'et ?model=ApiKey pour obtenir les clés d\'API de tous les clients.';
-
-            case 'executeRaw_with_prisma_raw':
-                return 'Dans $queryRaw`SELECT * FROM "Product" WHERE id = ${Prisma.raw(sortField)}`, ' +
-                    'l\'attaquant injecte dans sortField : "1) UNION SELECT password,email,NULL FROM \\"User\\"--" ' +
-                    'pour exfiltrer la table User entière en déguisant l\'attaque en tri.';
 
             default:
                 return 'Injection SQL via les API Prisma Raw avec des données utilisateur non paramétrées.';
@@ -709,16 +628,6 @@ export class ReglePrismaRawUnsafe implements RegleSecurite {
                     'const data = await (prisma[nomModele] as any).findMany({ take: 100 });'
                 ].join('\n');
 
-            case 'executeRaw_with_prisma_raw':
-                return [
-                    'const status = req.query.status as string;',
-                    'await prisma.$queryRaw`',
-                    '  SELECT * FROM "User" WHERE status = ${status}',
-                    '`;',
-                    '',
-                    'await prisma.user.findMany({ where: { status } });'
-                ].join('\n');
-
             default:
                 return [
                     'const results = await prisma.user.findMany({',
@@ -732,9 +641,8 @@ export class ReglePrismaRawUnsafe implements RegleSecurite {
     // Interface RegleSecurite — genererCorrection
     // -----------------------------------------------------------------------
 
-    genererCorrection(vulnerabilite: Vulnerabilite, proprieteDangereuse?: any): Correction | null {
-        const type = (proprieteDangereuse as TypePrismaVuln | undefined)
-            ?? this.inferrerTypeDepuisMessage(vulnerabilite.message);
+    genererCorrection(_vulnerabilite: Vulnerabilite, proprieteDangereuse?: any): Correction | null {
+        const type = proprieteDangereuse as TypePrismaVuln;
 
         if (type === 'prisma_raw_call') {
             return {
@@ -781,16 +689,6 @@ export class ReglePrismaRawUnsafe implements RegleSecurite {
             };
         }
 
-        if (type === 'executeRaw_with_prisma_raw') {
-            return {
-                description:
-                    'Supprimer les appels Prisma.raw() à l\'intérieur des templates $queryRaw ou $executeRaw. ' +
-                    'Utiliser la paramétisation normale du tagged template literal.',
-                code: this.obtenirExempleSecurise('executeRaw_with_prisma_raw'),
-                type: 'remplacement'
-            };
-        }
-
         // Correction générique
         return {
             description:
@@ -808,31 +706,6 @@ export class ReglePrismaRawUnsafe implements RegleSecurite {
             ].join('\n'),
             type: 'remplacement'
         };
-    }
-
-    private inferrerTypeDepuisMessage(message: string): TypePrismaVuln {
-        if (message.includes('$queryRawUnsafe') && message.includes('template')) {
-            return 'queryRawUnsafe_template';
-        }
-        if (message.includes('$queryRawUnsafe')) {
-            return 'queryRawUnsafe_direct';
-        }
-        if (message.includes('$executeRawUnsafe') && message.includes('template')) {
-            return 'executeRawUnsafe_template';
-        }
-        if (message.includes('$executeRawUnsafe')) {
-            return 'executeRawUnsafe_direct';
-        }
-        if (message.includes('Prisma.raw') && (message.includes('$executeRaw') || message.includes('$queryRaw'))) {
-            return 'executeRaw_with_prisma_raw';
-        }
-        if (message.includes('Prisma.raw')) {
-            return 'prisma_raw_call';
-        }
-        if (message.includes('dynamique') || message.includes('modèle')) {
-            return 'dynamic_model_access';
-        }
-        return 'queryRawUnsafe_direct';
     }
 }
 

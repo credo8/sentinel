@@ -74,21 +74,13 @@ export interface Vulnerabilite {
     // Contexte
     contexteCode: string;
     codeVulnerable: string;
-    codeSecurise?: string;
-    
-    // Métadonnées
-    metadonneesOWASP?: MetadonneesOWASP;
     ressources?: RessourceApprentissage[];
     
     // Gestion
     ignoree: boolean;
     raisonIgnorance?: string;
     dateDetection: Date;
-    hashDetection: string; // Pour éviter les doublons
-    
-    // Métriques
-    complexiteExploitation: 'FAIBLE' | 'MOYENNE' | 'ELEVEE';
-    impactMetier: 'FAIBLE' | 'MOYEN' | 'ELEVE';
+    hashDetection: string;
     cvssScore?: number; // Score CVSS si applicable
 }
 
@@ -323,8 +315,6 @@ export function creerVulnerabilite(donnees: Partial<Vulnerabilite>): Vulnerabili
         ignoree: false,
         dateDetection: new Date(),
         hashDetection: '',
-        complexiteExploitation: 'MOYENNE',
-        impactMetier: 'MOYEN'
     };
     
     vulnerabilite.hashDetection = genererHashVulnerabilite(vulnerabilite);
@@ -363,7 +353,6 @@ export interface RapportExport {
         ligne: number;
         message: string;
         codeVulnerable: string;
-        codeSecurise?: string;
         correctionRecommandee?: string;
         ressources?: Array<{
             titre: string;

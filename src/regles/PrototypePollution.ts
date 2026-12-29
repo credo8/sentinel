@@ -1,11 +1,11 @@
 import * as t from '@babel/types';
+import { obtenirNomComplet } from './noms';
 import {
     RegleSecurite,
     Vulnerabilite,
     Correction,
     Severite,
     creerVulnerabilite,
-    MetadonneesOWASP,
     RessourceApprentissage
 } from '../types/Vulnerabilite';
 import { NoeudAvecContexte } from '../analyseur/ParseurAST';
@@ -19,7 +19,6 @@ type TypePollution =
     | 'merge_lodash'
     | 'merge_objet'
     | 'assign_objet'
-    | 'spread_corps'
     | 'acces_crochet_dynamique'
     | 'assignation_proto_direct'
     | 'define_property'
@@ -142,7 +141,7 @@ export class ReglePrototypePollution implements RegleSecurite {
         contexteAnalyse: ContexteAnalyse
     ): Vulnerabilite[] {
         const vulnerabilites: Vulnerabilite[] = [];
-        const nomMethode = this.obtenirNomCompletAppel(appel.callee);
+        const nomMethode = obtenirNomComplet(appel.callee);
         const nomCourt = nomMethode.includes('.') ? nomMethode.split('.').pop()! : nomMethode;
 
         // -----------------------------------------------------------------------
@@ -310,7 +309,7 @@ export class ReglePrototypePollution implements RegleSecurite {
         // L'iterable doit être Object.keys(…)
         if (!t.isCallExpression(boucle.right)) { return null; }
         const appel = boucle.right as t.CallExpression;
-        const nomAppel = this.obtenirNomCompletAppel(appel.callee);
+        const nomAppel = obtenirNomComplet(appel.callee);
         if (nomAppel !== 'Object.keys' || !estEntreeUtilisateur(appel.arguments[0], contexteNoeud, { structure: true })) { return null; }
 
         // Vérifier via l'AST que le corps contient une assignation avec crochet dynamique
@@ -420,7 +419,7 @@ export class ReglePrototypePollution implements RegleSecurite {
     private estDansContexteMerge(contexteNoeud: NoeudAvecContexte): boolean {
         for (const parent of contexteNoeud.parents) {
             if (t.isCallExpression(parent)) {
-                const nom = this.obtenirNomCompletAppel(parent.callee);
+                const nom = obtenirNomComplet(parent.callee);
                 const nomCourt = nom.includes('.') ? nom.split('.').pop()! : nom;
                 if (this.fonctionsMergeDangereuses.has(nomCourt)) { return true; }
                 if (this.membresMergeDangereux.includes(nom)) { return true; }
@@ -439,28 +438,6 @@ export class ReglePrototypePollution implements RegleSecurite {
     }
 
     // ===========================================================================
-    // Utilitaires AST
-    // ===========================================================================
-
-    private obtenirNomCompletMembre(membre: t.MemberExpression): string {
-        const parties: string[] = [];
-        let courant: t.Node = membre;
-        while (t.isMemberExpression(courant)) {
-            if (t.isIdentifier(courant.property)) { parties.unshift(courant.property.name); }
-            else if (t.isStringLiteral(courant.property)) { parties.unshift(courant.property.value); }
-            courant = courant.object;
-        }
-        if (t.isIdentifier(courant)) { parties.unshift(courant.name); }
-        return parties.join('.');
-    }
-
-    private obtenirNomCompletAppel(callee: t.Node): string {
-        if (t.isIdentifier(callee)) { return callee.name; }
-        if (t.isMemberExpression(callee)) { return this.obtenirNomCompletMembre(callee); }
-        return '';
-    }
-
-    // ===========================================================================
     // Construction de la vulnérabilité
     // ===========================================================================
 
@@ -471,34 +448,6 @@ export class ReglePrototypePollution implements RegleSecurite {
         contexteAnalyse: ContexteAnalyse,
         message: string
     ): Vulnerabilite {
-        const metadonneesOWASP: MetadonneesOWASP = {
-            idOWASP: 'A03:2021',
-            categorieOWASP: 'Injection — Pollution de prototype',
-            titreOWASP: 'Prototype Pollution',
-            descriptionOWASP:
-                'La pollution de prototype JavaScript permet à un attaquant de modifier ' +
-                'Object.prototype en injectant des clés spéciales (__proto__, constructor, prototype) ' +
-                'via des fonctions de fusion récursive ou des accès dynamiques aux propriétés. ' +
-                'Toutes les instances d\'Object héritent ensuite des propriétés injectées.',
-            impactPotentiel:
-                'Contournement d\'authentification (ex: admin=true sur toutes les instances), ' +
-                'injection dans les moteurs de template (Handlebars, Pug, EJS), ' +
-                'exécution de code arbitraire côté serveur (RCE via gadget chains), ' +
-                'déni de service (crash de l\'application Node.js)',
-            vecteurAttaque:
-                'L\'attaquant envoie {"__proto__":{"admin":true}} dans req.body. ' +
-                'Après fusion avec _.merge({}, userInput), tous les objets JavaScript ' +
-                'héritent de la propriété "admin" valant true.',
-            contreMesures: [
-                'Utiliser Object.create(null) pour créer des objets sans prototype',
-                'Valider les données utilisateur avec un schéma JSON avant toute fusion',
-                'Utiliser structuredClone() ou JSON.parse(JSON.stringify()) à la place du deep merge',
-                'Filtrer les clés __proto__, constructor, prototype avant fusion',
-                'Object.freeze(Object.prototype) pour immobiliser le prototype global',
-                'Mettre à jour lodash >= 4.17.21 (patch CVE-2019-10744)',
-                'Utiliser Map au lieu de plain objects pour les dictionnaires dynamiques'
-            ]
-        };
 
         const ressources: RessourceApprentissage[] = [
             {
@@ -546,11 +495,7 @@ export class ReglePrototypePollution implements RegleSecurite {
             scenarioAttaque: this.obtenirScenarioAttaque(type),
             contexteCode: ligneCode,
             codeVulnerable: ligneCode,
-            codeSecurise: this.obtenirExempleSecurise(type),
-            metadonneesOWASP,
             ressources,
-            complexiteExploitation: 'MOYENNE',
-            impactMetier: 'ELEVE',
             cvssScore: 8.0
         });
 
@@ -571,7 +516,6 @@ export class ReglePrototypePollution implements RegleSecurite {
             case 'merge_lodash':             return 90;  // Lodash explicitement nommé
             case 'json_parse_merge':         return 85;
             case 'merge_objet':              return 85;
-            case 'spread_corps':             return 80;
             case 'acces_crochet_dynamique':  return 80;
             case 'assign_objet':             return 80;
             case 'define_property':          return 85;
@@ -585,7 +529,6 @@ export class ReglePrototypePollution implements RegleSecurite {
             case 'merge_lodash':              return 'Fusion Lodash avec entrée utilisateur';
             case 'merge_objet':               return 'Fusion récursive avec entrée utilisateur';
             case 'assign_objet':              return 'Object.assign() avec entrée utilisateur';
-            case 'spread_corps':              return 'Spread d\'objet utilisateur';
             case 'acces_crochet_dynamique':   return 'Accès par crochet avec clé dynamique';
             case 'assignation_proto_direct':  return 'Assignation directe à __proto__/constructor';
             case 'define_property':           return 'Object.defineProperty() avec clé utilisateur';
@@ -622,13 +565,6 @@ export class ReglePrototypePollution implements RegleSecurite {
                     'une cible. Si l\'objet source (req.body) contient {"__proto__": {"admin": true}}, ' +
                     'la propriété __proto__ est copiée, modifiant le prototype de l\'objet cible. ' +
                     'Note : moins grave que le deep merge car non récursif.'
-                );
-            case 'spread_corps':
-                return (
-                    'L\'opérateur spread {...req.body} copie les propriétés énumérables de req.body. ' +
-                    'Un objet malveillant {"__proto__": {"polluted": true}} peut être spread dans ' +
-                    'un objet littéral, bien que les moteurs JS modernes protègent partiellement ' +
-                    'contre cette variante. Restera problématique avec des bibliothèques de fusion.'
                 );
             case 'acces_crochet_dynamique':
                 return (
@@ -693,57 +629,6 @@ export class ReglePrototypePollution implements RegleSecurite {
                     'L\'attaquant injecte {"__proto__":{"admin":true}} dans les données utilisateur. ' +
                     'Après traitement, ({}).admin === true pour tous les objets JavaScript de l\'application.'
                 );
-        }
-    }
-
-    private obtenirExempleSecurise(type: TypePollution): string {
-        switch (type) {
-            case 'merge_lodash':
-            case 'merge_objet':
-                return [
-                    'const données = structuredClone(valeurParDéfaut);',
-                    '',
-                    'function nettoyerObjet<T extends Record<string, unknown>>(obj: T): T {',
-                    '    const clésSensibles = new Set([\'__proto__\', \'constructor\', \'prototype\']);',
-                    '    return Object.fromEntries(',
-                    '        Object.entries(obj).filter(([k]) => !clésSensibles.has(k))',
-                    '    ) as T;',
-                    '}',
-                    'const saisieNettoyée = nettoyerObjet(req.body);',
-                    'const résultat = _.merge({}, valeurParDéfaut, saisieNettoyée);',
-                    '',
-                    "import { z } from 'zod';",
-                    'const schéma = z.object({ nom: z.string(), age: z.number() });',
-                    'const données2 = schéma.parse(req.body);'
-                ].join('\n');
-            case 'assign_objet':
-                return [
-                    'const { nom, email } = req.body;',
-                    'const utilisateurMisÀJour = Object.assign({}, utilisateurExistant, {',
-                    '    nom: typeof nom === \'string\' ? nom : utilisateurExistant.nom,',
-                    '    email: typeof email === \'string\' ? email : utilisateurExistant.email',
-                    '});'
-                ].join('\n');
-            case 'acces_crochet_dynamique':
-                return [
-                    'const stockage = new Map<string, unknown>();',
-                    'stockage.set(req.query.key as string, req.query.value);',
-                    '',
-                    'const CLÉS_AUTORISÉES = new Set([\'couleur\', \'langue\', \'thème\']);',
-                    'const clé = req.query.key as string;',
-                    'if (!CLÉS_AUTORISÉES.has(clé)) {',
-                    '    throw new Error(`Clé non autorisée : ${clé}`);',
-                    '}',
-                    'objetConfig[clé] = req.query.value;'
-                ].join('\n');
-            default:
-                return [
-                    'const objetSécurisé = Object.create(null);',
-                    '',
-                    "import { z } from 'zod';",
-                    'const schéma = z.object({ /* champs attendus */ });',
-                    'const donnéesValidées = schéma.parse(req.body);'
-                ].join('\n');
         }
     }
 

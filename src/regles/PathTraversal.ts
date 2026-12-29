@@ -1,11 +1,11 @@
 import * as t from '@babel/types';
+import { obtenirNomComplet, obtenirNomMethode } from './noms';
 import {
     RegleSecurite,
     Vulnerabilite,
     Correction,
     Severite,
     creerVulnerabilite,
-    MetadonneesOWASP,
     RessourceApprentissage
 } from '../types/Vulnerabilite';
 import { NoeudAvecContexte } from '../analyseur/ParseurAST';
@@ -16,16 +16,13 @@ import { ContexteAnalyse } from '../types/Vulnerabilite';
  * Types de path traversal détectés
  */
 type TypePathTraversal =
-    | 'concatenation_directe'
     | 'join_non_valide'
     | 'resolve_utilisateur'
     | 'sink_fichier_direct'
     | 'require_dynamique'
     | 'import_dynamique'
     | 'sendfile_express'
-    | 'extraction_archive'
-    | 'validation_insuffisante'
-    | 'dirname_concatenation';
+    | 'validation_insuffisante';
 
 /**
  * Informations sur un sink (point de consommation) de fichier dangereux
@@ -153,8 +150,8 @@ export class ReglePathTraversal implements RegleSecurite {
         contexteAnalyse: ContexteAnalyse
     ): Vulnerabilite[] {
         const vulns: Vulnerabilite[] = [];
-        const nomMethode = this.obtenirNomMethode(appel.callee);
-        const nomComplet = this.obtenirNomComplet(appel.callee);
+        const nomMethode = obtenirNomMethode(appel.callee);
+        const nomComplet = obtenirNomComplet(appel.callee);
 
         // --- require() dynamique ---
         if (nomMethode === 'require' && appel.arguments.length > 0) {
@@ -227,7 +224,7 @@ export class ReglePathTraversal implements RegleSecurite {
 
         // fs.readFile(path.join(…)) : déjà signalé par fs.readFile
         const parent = contexteNoeud.parents[0];
-        if (t.isCallExpression(parent) && this.trouverSink(this.obtenirNomMethode(parent.callee), this.obtenirNomComplet(parent.callee))) { return null; }
+        if (t.isCallExpression(parent) && this.trouverSink(obtenirNomMethode(parent.callee), obtenirNomComplet(parent.callee))) { return null; }
 
         if (argsDangereux.length === 0 || moteurTaintInterFonctions.resultatEstVerifie(contexteNoeud)) { return null; }
 
@@ -333,29 +330,6 @@ export class ReglePathTraversal implements RegleSecurite {
         contexteNoeud: NoeudAvecContexte,
         contexteAnalyse: ContexteAnalyse
     ): Vulnerabilite {
-        const metadonneesOWASP: MetadonneesOWASP = {
-            idOWASP: 'A01:2021',
-            categorieOWASP: 'Broken Access Control',
-            titreOWASP: 'Path Traversal / Directory Traversal',
-            descriptionOWASP:
-                'Une traversée de répertoire permet à un attaquant d\'accéder à des fichiers ' +
-                'situés hors du répertoire prévu en manipulant des chemins avec des séquences "../". ' +
-                'Cela peut exposer des fichiers de configuration, des clés privées ou des données sensibles.',
-            impactPotentiel:
-                'Lecture de fichiers sensibles (/etc/passwd, .env, clés privées), ' +
-                'écriture arbitraire (déploiement de webshells, modification de configuration), ' +
-                'exécution de code à distance via des modules chargés dynamiquement.',
-            vecteurAttaque:
-                'L\'attaquant forge un nom de fichier ou chemin contenant "../" (ou ses variantes encodées ' +
-                '%2F, %252F, ....//.../) pour sortir du répertoire autorisé.',
-            contreMesures: [
-                'Utiliser path.basename() pour extraire uniquement le nom de fichier sans chemin',
-                'Résoudre le chemin avec path.resolve() et vérifier qu\'il commence par le répertoire de base',
-                'Utiliser une liste blanche (whitelist) de fichiers ou répertoires autorisés',
-                'Ne jamais concaténer directement des entrées utilisateur avec des chemins de fichier',
-                'Normaliser les chemins et rejeter ceux contenant des séquences de traversal'
-            ]
-        };
 
         const ressources: RessourceApprentissage[] = [
             {
@@ -393,10 +367,7 @@ export class ReglePathTraversal implements RegleSecurite {
                 'potentiellement des fichiers de configuration, des clés privées ou des données utilisateurs.',
             scenarioAttaque: this.obtenirScenarioAttaque(type),
             codeVulnerable,
-            metadonneesOWASP,
             ressources,
-            complexiteExploitation: 'FAIBLE',
-            impactMetier: 'ELEVE',
             cvssScore: severite === 'CRITIQUE' ? 9.1 : 7.5
         });
 
@@ -564,110 +535,7 @@ export class ReglePathTraversal implements RegleSecurite {
             });
         }
 
-        // Alternative 5 : Extraction d'archive sécurisée
-        if (type === 'extraction_archive') {
-            alternatives.push({
-                description: 'Extraction d\'archive : valider chaque entrée avant extraction pour éviter le Zip Slip',
-                code: [
-                    `import path from 'path';`,
-                    `import fs from 'fs/promises';`,
-                    `import AdmZip from 'adm-zip'; // npm install adm-zip`,
-                    ``,
-                    `const DESTINATION = path.resolve('/var/app/uploads/extractions');`,
-                    `const TAILLE_MAX_TOTALE = 100 * 1024 * 1024; // 100 Mo max (anti-zip bomb)`,
-                    `const ENTREES_MAX = 1000;`,
-                    ``,
-                    `async function extraireZipSûr(cheminZip: string): Promise<void> {`,
-                    `  const zip = new AdmZip(cheminZip);`,
-                    `  const entrees = zip.getEntries();`,
-                    ``,
-                    `  if (entrees.length > ENTREES_MAX) throw new Error('Archive trop volumineuse');`,
-                    ``,
-                    `  let tailleTotal = 0;`,
-                    `  for (const entree of entrees) {`,
-                    `    const cheminCible = path.resolve(DESTINATION, entree.entryName);`,
-                    ``,
-                    `    if (!cheminCible.startsWith(DESTINATION + path.sep)) {`,
-                    `      throw new Error(\`Zip Slip détecté : \${entree.entryName}\`);`,
-                    `    }`,
-                    ``,
-                    `    tailleTotal += entree.header.size;`,
-                    `    if (tailleTotal > TAILLE_MAX_TOTALE) throw new Error('Archive trop grande décompressée');`,
-                    ``,
-                    `    // Extraire l'entrée validée`,
-                    `    if (!entree.isDirectory) {`,
-                    `      await fs.mkdir(path.dirname(cheminCible), { recursive: true });`,
-                    `      await fs.writeFile(cheminCible, entree.getData());`,
-                    `    }`,
-                    `  }`,
-                    `}`
-                ].join('\n'),
-                type: 'remplacement'
-            });
-        }
-
-        // Alternative 6 : __dirname + validation
-        if (type === 'dirname_concatenation') {
-            alternatives.push({
-                description: '__dirname/import.meta.url : construire des chemins avec path.join() et valider le résultat',
-                code: [
-                    `import path from 'path';`,
-                    `import { fileURLToPath } from 'url';`,
-                    ``,
-                    `const __filename = fileURLToPath(import.meta.url);`,
-                    `const __dirname = path.dirname(__filename);`,
-                    ``,
-                    `const TEMPLATES_DIR = path.resolve(__dirname, '..', 'templates');`,
-                    ``,
-                    `function chargerTemplate(nom: string): string {`,
-                    `  const nomSûr = path.basename(nom);`,
-                    ``,
-                    `  if (!/^[a-zA-Z0-9_-]+\.(hbs|html)$/.test(nomSûr)) {`,
-                    `    throw new Error('Nom de template invalide');`,
-                    `  }`,
-                    ``,
-                    `  const cheminFinal = path.resolve(TEMPLATES_DIR, nomSûr);`,
-                    `  if (!cheminFinal.startsWith(TEMPLATES_DIR + path.sep)) {`,
-                    `    throw new Error('Traversée de répertoire détectée');`,
-                    `  }`,
-                    ``,
-                    `  return require('fs').readFileSync(cheminFinal, 'utf8');`,
-                    `}`
-                ].join('\n'),
-                type: 'remplacement'
-            });
-        }
-
         return alternatives;
-    }
-
-    // -------------------------------------------------------------------------
-    // Utilitaires
-    // -------------------------------------------------------------------------
-
-    private obtenirNomMethode(callee: t.Node): string {
-        if (t.isIdentifier(callee)) { return callee.name; }
-        if (t.isMemberExpression(callee) && t.isIdentifier(callee.property)) {
-            return callee.property.name;
-        }
-        return '';
-    }
-
-    private obtenirNomComplet(noeud: t.Node): string {
-        if (t.isIdentifier(noeud)) { return noeud.name; }
-        if (t.isMemberExpression(noeud)) {
-            const parties: string[] = [];
-            let courant: t.Node = noeud;
-            while (t.isMemberExpression(courant)) {
-                if (t.isIdentifier(courant.property)) {
-                    parties.unshift(courant.property.name);
-                }
-                courant = courant.object;
-            }
-            if (t.isIdentifier(courant)) { parties.unshift(courant.name); }
-            return parties.join('.');
-        }
-        return '';
     }
 
     private trouverSink(nomMethode: string, nomComplet: string): SinkFichier | null {
@@ -685,26 +553,19 @@ export class ReglePathTraversal implements RegleSecurite {
 
     private obtenirNomType(type: TypePathTraversal): string {
         const noms: Record<TypePathTraversal, string> = {
-            concatenation_directe: 'Concaténation directe de chemin',
             join_non_valide: 'path.join() sans validation',
             resolve_utilisateur: 'path.resolve() avec entrée utilisateur',
             sink_fichier_direct: 'Sink de fichier avec entrée directe',
             require_dynamique: 'require() dynamique',
             import_dynamique: 'import() dynamique',
             sendfile_express: 'Express sendFile() non sécurisé',
-            extraction_archive: 'Extraction d\'archive non sécurisée',
             validation_insuffisante: 'Validation de traversal insuffisante',
-            dirname_concatenation: 'Concaténation avec __dirname'
         };
         return noms[type] ?? type;
     }
 
     private obtenirDescriptionDetaillee(type: TypePathTraversal): string {
         switch (type) {
-            case 'concatenation_directe':
-                return 'Une concaténation de chaîne construit un chemin de fichier en incluant directement ' +
-                    'une entrée utilisateur sans normalisation ni validation du résultat. ' +
-                    'Un attaquant peut inclure des séquences "../" pour remonter dans l\'arborescence.';
             case 'join_non_valide':
                 return 'path.join() est utilisé avec une entrée utilisateur sans vérifier que le chemin ' +
                     'résultant reste dans le répertoire de base autorisé. path.join() normalise les chemins ' +
@@ -735,7 +596,6 @@ export class ReglePathTraversal implements RegleSecurite {
 
     private obtenirScenarioAttaque(type: TypePathTraversal): string {
         switch (type) {
-            case 'concatenation_directe':
             case 'join_non_valide':
                 return `Un attaquant envoie req.params.filename = "../../.env" ou "../../../etc/passwd".
 Le code construit path.join('/var/app/uploads', '../../.env') qui résout à '/var/.env'.

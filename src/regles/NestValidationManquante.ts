@@ -1,9 +1,9 @@
 import * as t from '@babel/types';
+import { obtenirNomComplet, obtenirNomMethode } from './noms';
 import {
     ContexteAnalyse,
     Correction,
     creerVulnerabilite,
-    MetadonneesOWASP,
     RessourceApprentissage,
     RegleSecurite,
     Severite,
@@ -26,10 +26,7 @@ type TypeNestValidation =
     | 'dto_sans_decorateur'
     | 'validation_pipe_sans_whitelist'
     | 'nested_dto_sans_validate_nested'
-    | 'dto_champ_requis_sans_is_not_empty'
-    | 'dto_enum_sans_is_enum'
-    | 'mass_assignment_sans_whitelist'
-    | 'global_pipe_absent';
+    | 'mass_assignment_sans_whitelist';
 
 interface InfoDecorateur {
     nom: string;
@@ -341,7 +338,7 @@ export class RegleNestValidationManquante implements RegleSecurite {
         const callee = isNew ? (noeud as t.NewExpression).callee : (noeud as t.CallExpression).callee;
         const args = isNew ? (noeud as t.NewExpression).arguments : (noeud as t.CallExpression).arguments;
 
-        const nomMethode = t.isIdentifier(callee) ? callee.name : this.obtenirNomMethode(callee);
+        const nomMethode = t.isIdentifier(callee) ? callee.name : obtenirNomMethode(callee);
 
         if (nomMethode !== 'ValidationPipe') {
             return null;
@@ -494,11 +491,10 @@ export class RegleNestValidationManquante implements RegleSecurite {
         contexteNoeud: NoeudAvecContexte,
         contexteAnalyse: ContexteAnalyse
     ): Vulnerabilite | null {
-        const nomMethode = this.obtenirNomMethode(appel.callee);
+        const nomMethode = obtenirNomMethode(appel.callee);
         const nomObjet = this.obtenirNomObjet(appel.callee);
 
-        const estObjectAssign = (nomMethode === 'assign' && nomObjet === 'Object');
-        const estSpread = false; // Géré séparément via AssignmentExpression
+        const estObjectAssign = (nomMethode === 'assign' && nomObjet === 'Object'); // Géré séparément via AssignmentExpression
 
         if (!estObjectAssign) {
             // Détecter repository.save(dto) ou entity.update(dto) dans un contexte sans validation
@@ -524,7 +520,7 @@ export class RegleNestValidationManquante implements RegleSecurite {
         }
 
         const nomSource = t.isIdentifier(sourceArg) ? sourceArg.name
-            : t.isMemberExpression(sourceArg) ? this.obtenirNomComplet(sourceArg)
+            : t.isMemberExpression(sourceArg) ? obtenirNomComplet(sourceArg)
             : '';
 
         // Vérifier si la source ressemble à un paramètre de contrôleur non filtré
@@ -665,44 +661,9 @@ export class RegleNestValidationManquante implements RegleSecurite {
         return patternsParametresBruts.some(p => p.test(nomMin));
     }
 
-    // -----------------------------------------------------------------------
-    // Helpers AST
-    // -----------------------------------------------------------------------
-
-    private obtenirNomMethode(callee: t.Node): string {
-        if (t.isIdentifier(callee)) {
-            return callee.name;
-        }
-        if (t.isMemberExpression(callee) && t.isIdentifier(callee.property)) {
-            return callee.property.name;
-        }
-        return '';
-    }
-
     private obtenirNomObjet(callee: t.Node): string {
         if (t.isMemberExpression(callee) && t.isIdentifier(callee.object)) {
             return callee.object.name;
-        }
-        return '';
-    }
-
-    private obtenirNomComplet(noeud: t.Node): string {
-        if (t.isIdentifier(noeud)) {
-            return noeud.name;
-        }
-        if (t.isMemberExpression(noeud)) {
-            const parties: string[] = [];
-            let courant: t.Node = noeud;
-            while (t.isMemberExpression(courant)) {
-                if (t.isIdentifier(courant.property)) {
-                    parties.unshift(courant.property.name);
-                }
-                courant = courant.object;
-            }
-            if (t.isIdentifier(courant)) {
-                parties.unshift(courant.name);
-            }
-            return parties.join('.');
         }
         return '';
     }
@@ -720,32 +681,6 @@ export class RegleNestValidationManquante implements RegleSecurite {
         severite: Severite,
         cvss: number
     ): Vulnerabilite {
-        const metadonneesOWASP: MetadonneesOWASP = {
-            idOWASP: 'A03:2021',
-            categorieOWASP: 'Injection / Validation des entrées',
-            titreOWASP: 'Validation d\'entrée insuffisante dans NestJS',
-            descriptionOWASP:
-                'L\'absence de validation des entrées permet à un attaquant de passer des données ' +
-                'inattendues qui peuvent corrompre l\'état de l\'application, provoquer des erreurs ' +
-                'inattendues, ou exploiter des failles de logique métier via le mass assignment.',
-            impactPotentiel:
-                'Élévation de privilèges via mass assignment (isAdmin: true), corruption de données, ' +
-                'contournement de règles métier, injection de types inattendus causant des erreurs ' +
-                'de traitement, et potentiellement des injections dans la base de données si ' +
-                'les données non validées sont utilisées dans des requêtes ORM.',
-            vecteurAttaque:
-                'L\'attaquant envoie une requête HTTP avec des champs supplémentaires non prévus ' +
-                '(ex: { email: "user@ex.com", isAdmin: true, role: "SUPERADMIN" }). Sans whitelist, ' +
-                'ces champs sont acceptés et peuvent être assignés à l\'entité en base de données.',
-            contreMesures: [
-                'Configurer ValidationPipe globalement avec whitelist: true et forbidNonWhitelisted: true',
-                'Créer des classes DTO dédiées avec des décorateurs class-validator sur chaque propriété',
-                'Utiliser @IsString(), @IsInt(), @IsEmail() sur les champs appropriés',
-                'Utiliser @ValidateNested() avec @Type(() => NestedDto) pour les objets imbriqués',
-                'Ne jamais utiliser @Body() body: any ou @Body() body: object',
-                'Ajouter app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true })) dans main.ts'
-            ]
-        };
 
         const ressources: RessourceApprentissage[] = [
             {
@@ -794,11 +729,7 @@ export class RegleNestValidationManquante implements RegleSecurite {
                 'ou provoquer des erreurs de traitement exploitables.',
             scenarioAttaque: this.obtenirScenarioAttaque(type),
             codeVulnerable: ligneCode,
-            codeSecurise: this.obtenirExempleSecurise(type),
-            metadonneesOWASP,
             ressources,
-            complexiteExploitation: 'FAIBLE',
-            impactMetier: 'ELEVE',
             cvssScore: cvss
         });
 
@@ -1039,10 +970,7 @@ export class RegleNestValidationManquante implements RegleSecurite {
             dto_sans_decorateur: 'DTO sans décorateurs class-validator',
             validation_pipe_sans_whitelist: 'ValidationPipe sans whitelist',
             nested_dto_sans_validate_nested: 'DTO imbriqué sans @ValidateNested + @Type',
-            dto_champ_requis_sans_is_not_empty: 'Champ requis sans @IsNotEmpty()',
-            dto_enum_sans_is_enum: 'Champ enum sans @IsEnum()',
             mass_assignment_sans_whitelist: 'Mass assignment sans whitelist',
-            global_pipe_absent: 'Pipe global de validation absent'
         };
         return libelles[type] ?? type;
     }
@@ -1056,10 +984,7 @@ export class RegleNestValidationManquante implements RegleSecurite {
             dto_sans_decorateur: 90,
             validation_pipe_sans_whitelist: 92,
             nested_dto_sans_validate_nested: 88,
-            dto_champ_requis_sans_is_not_empty: 80,
-            dto_enum_sans_is_enum: 80,
             mass_assignment_sans_whitelist: 78,
-            global_pipe_absent: 75
         };
         return confiances[type] ?? 80;
     }
@@ -1309,9 +1234,8 @@ export class RegleNestValidationManquante implements RegleSecurite {
     // Interface RegleSecurite — genererCorrection
     // -----------------------------------------------------------------------
 
-    genererCorrection(vulnerabilite: Vulnerabilite, proprieteDangereuse?: any): Correction | null {
-        const type = (proprieteDangereuse as TypeNestValidation | undefined)
-            ?? this.inferrerTypeDepuisMessage(vulnerabilite.message);
+    genererCorrection(_vulnerabilite: Vulnerabilite, proprieteDangereuse?: any): Correction | null {
+        const type = proprieteDangereuse as TypeNestValidation;
 
         if (type === 'body_type_any' || type === 'body_type_object') {
             return {
@@ -1371,31 +1295,6 @@ export class RegleNestValidationManquante implements RegleSecurite {
             code: this.obtenirExempleSecurise('body_type_any'),
             type: 'remplacement'
         };
-    }
-
-    private inferrerTypeDepuisMessage(message: string): TypeNestValidation {
-        if (message.includes('@Body') && (message.includes('any') || message.includes('object'))) {
-            return message.includes('object') ? 'body_type_object' : 'body_type_any';
-        }
-        if (message.includes('@Query')) {
-            return 'query_type_any';
-        }
-        if (message.includes('@Param')) {
-            return 'param_type_any';
-        }
-        if (message.includes('ValidationPipe') || message.includes('whitelist')) {
-            return 'validation_pipe_sans_whitelist';
-        }
-        if (message.includes('décorateur') || message.includes('class-validator')) {
-            return 'dto_sans_decorateur';
-        }
-        if (message.includes('ValidateNested') || message.includes('@Type')) {
-            return 'nested_dto_sans_validate_nested';
-        }
-        if (message.includes('mass assignment') || message.includes('Object.assign')) {
-            return 'mass_assignment_sans_whitelist';
-        }
-        return 'body_type_any';
     }
 
     // -----------------------------------------------------------------------

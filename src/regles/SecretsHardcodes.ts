@@ -5,7 +5,6 @@ import {
     Correction,
     Severite,
     creerVulnerabilite,
-    MetadonneesOWASP,
     RessourceApprentissage
 } from '../types/Vulnerabilite';
 import { NoeudAvecContexte } from '../analyseur/ParseurAST';
@@ -710,28 +709,6 @@ export class RegleSecretsHardcodes implements RegleSecurite {
         const codeVulnerable = this.extraireCodeLigne(contexteAnalyse.contenu, contexteNoeud.position.debut.ligne);
         const valeurMasquee = this.masquerValeur(valeur);
 
-        const metadonneesOWASP: MetadonneesOWASP = {
-            idOWASP: 'A02:2021',
-            categorieOWASP: 'Cryptographic Failures',
-            titreOWASP: 'Utilisation de credentials codés en dur',
-            descriptionOWASP:
-                'Des secrets (clés API, mots de passe, tokens) sont présents en clair dans le code source, ' +
-                'les rendant accessibles à quiconque peut lire le dépôt, les artefacts de build ou les variables d\'environnement.',
-            impactPotentiel:
-                'Compromission totale du service protégé par le secret, usurpation d\'identité, ' +
-                'exfiltration de données, accès non autorisé aux bases de données et services cloud.',
-            vecteurAttaque:
-                'L\'attaquant accède au code source (dépôt git public/volé, fuite de build, npm package) ' +
-                'et extrait le secret pour l\'utiliser contre les APIs ou bases de données cibles.',
-            contreMesures: [
-                'Stocker les secrets uniquement dans des variables d\'environnement ou gestionnaires de secrets',
-                'Utiliser des outils comme AWS Secrets Manager, HashiCorp Vault, Azure Key Vault',
-                'Mettre en place des hooks git pre-commit (git-secrets, gitleaks, truffleHog)',
-                'Effectuer des rotations régulières des credentials',
-                'Révoquer immédiatement tout secret exposé dans l\'historique git'
-            ]
-        };
-
         const ressources: RessourceApprentissage[] = [
             {
                 titre: 'OWASP Secrets Management Cheat Sheet',
@@ -780,10 +757,7 @@ export class RegleSecretsHardcodes implements RegleSecurite {
                 'accès non autorisé aux données, frais cloud non autorisés.',
             scenarioAttaque: this.obtenirScenarioAttaque(type, nomVariable),
             codeVulnerable,
-            metadonneesOWASP,
             ressources,
-            complexiteExploitation: 'FAIBLE',
-            impactMetier: 'ELEVE',
             cvssScore: cvss
         });
 

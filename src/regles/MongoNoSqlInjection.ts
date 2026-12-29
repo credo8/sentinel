@@ -1,11 +1,11 @@
 import * as t from '@babel/types';
+import { obtenirNomComplet, obtenirNomMethode } from './noms';
 import {
     RegleSecurite,
     Vulnerabilite,
     Correction,
     Severite,
     creerVulnerabilite,
-    MetadonneesOWASP,
     RessourceApprentissage
 } from '../types/Vulnerabilite';
 import { NoeudAvecContexte } from '../analyseur/ParseurAST';
@@ -16,7 +16,6 @@ import { ContexteAnalyse } from '../types/Vulnerabilite';
  * Types d'injection NoSQL détectés
  */
 type TypeInjectionNoSql =
-    | 'operateur_injection'
     | 'corps_requete_direct'
     | 'javascript_where'
     | 'db_eval'
@@ -154,7 +153,7 @@ export class RegleMongoNoSqlInjection implements RegleSecurite {
         contexteAnalyse: ContexteAnalyse
     ): Vulnerabilite[] {
         const vulnerabilites: Vulnerabilite[] = [];
-        const nomCourt = this.obtenirNomMethodeCourt(appel.callee);
+        const nomCourt = obtenirNomMethode(appel.callee);
 
         const sink = this.indexSinks.get(nomCourt);
         if (!sink) { return vulnerabilites; }
@@ -246,11 +245,11 @@ export class RegleMongoNoSqlInjection implements RegleSecurite {
     private viseMongo(appel: t.CallExpression, contexteAnalyse: ContexteAnalyse): boolean {
         if (!t.isMemberExpression(appel.callee)) { return false; }
         const objet = appel.callee.object;
-        if (t.isCallExpression(objet)) { return this.obtenirNomMethodeCourt(objet.callee) === 'collection'; }
-        const nom = this.obtenirNomCompletAppel(objet);
+        if (t.isCallExpression(objet)) { return obtenirNomMethode(objet.callee) === 'collection'; }
+        const nom = obtenirNomComplet(objet);
         if (/prisma|service|repo(sitory)?$|controller|cache|client$/i.test(nom)) { return false; }
         // Noms propres à MongoDB
-        if (/^(find|find(One|ById)\w*|(update|delete|replace)(One|Many)|countDocuments|aggregate)$/.test(this.obtenirNomMethodeCourt(appel.callee))) { return true; }
+        if (/^(find|find(One|ById)\w*|(update|delete|replace)(One|Many)|countDocuments|aggregate)$/.test(obtenirNomMethode(appel.callee))) { return true; }
         return /(model|collection)$/i.test(nom) || /(^|\.)[A-Z]\w*$/.test(nom) || /mongo|typegoose/i.test(contexteAnalyse.contenu);
     }
 
@@ -351,33 +350,6 @@ export class RegleMongoNoSqlInjection implements RegleSecurite {
     }
 
     // ===========================================================================
-    // Utilitaires AST
-    // ===========================================================================
-
-    private obtenirNomCompletMembre(membre: t.MemberExpression): string {
-        const parties: string[] = [];
-        let courant: t.Node = membre;
-        while (t.isMemberExpression(courant)) {
-            if (t.isIdentifier(courant.property)) { parties.unshift(courant.property.name); }
-            else if (t.isStringLiteral(courant.property)) { parties.unshift(courant.property.value); }
-            courant = courant.object;
-        }
-        if (t.isIdentifier(courant)) { parties.unshift(courant.name); }
-        return parties.join('.');
-    }
-
-    private obtenirNomCompletAppel(callee: t.Node): string {
-        if (t.isIdentifier(callee)) { return callee.name; }
-        if (t.isMemberExpression(callee)) { return this.obtenirNomCompletMembre(callee); }
-        return '';
-    }
-
-    private obtenirNomMethodeCourt(callee: t.Node): string {
-        const nomComplet = this.obtenirNomCompletAppel(callee);
-        return nomComplet.includes('.') ? nomComplet.split('.').pop()! : nomComplet;
-    }
-
-    // ===========================================================================
     // Construction de la vulnérabilité
     // ===========================================================================
 
@@ -388,33 +360,6 @@ export class RegleMongoNoSqlInjection implements RegleSecurite {
         contexteAnalyse: ContexteAnalyse,
         message: string
     ): Vulnerabilite {
-        const metadonneesOWASP: MetadonneesOWASP = {
-            idOWASP: 'A03:2021',
-            categorieOWASP: 'Injection — NoSQL',
-            titreOWASP: 'Injection NoSQL',
-            descriptionOWASP:
-                'L\'injection NoSQL survient lorsque des données utilisateur non validées ' +
-                'sont incorporées dans des requêtes MongoDB. Un attaquant peut injecter des ' +
-                'opérateurs MongoDB ($gt, $ne, $regex, $where) pour contourner l\'authentification, ' +
-                'accéder à des données non autorisées ou exécuter du JavaScript côté serveur.',
-            impactPotentiel:
-                'Contournement d\'authentification ({"password":{"$ne":null}}), ' +
-                'exfiltration de toute la collection, modification ou suppression de données, ' +
-                'exécution de JavaScript côté serveur MongoDB ($where — MongoDB < 4.4), ' +
-                'déni de service via injection de regex complexes (ReDoS)',
-            vecteurAttaque:
-                'L\'attaquant envoie POST /login avec body {"username":"admin","password":{"$ne":null}}. ' +
-                'Si req.body est passé directement à findOne(), la requête devient ' +
-                'db.users.findOne({username:"admin", password:{$ne:null}}) et retourne l\'admin.',
-            contreMesures: [
-                'Utiliser le middleware express-mongo-sanitize pour supprimer automatiquement les opérateurs',
-                'Extraire et valider explicitement chaque champ : { username: String(req.body.username) }',
-                'Définir un schéma Mongoose strict et ne jamais passer req.body directement aux requêtes',
-                'Utiliser l\'opérateur $eq explicitement pour les comparaisons : { field: { $eq: valeur } }',
-                'Valider le format ObjectId avant usage comme _id avec mongoose.isValidObjectId()',
-                'Désactiver l\'exécution JavaScript dans MongoDB : --noscripting'
-            ]
-        };
 
         const ressources: RessourceApprentissage[] = [
             {
@@ -462,11 +407,7 @@ export class RegleMongoNoSqlInjection implements RegleSecurite {
             scenarioAttaque: this.obtenirScenarioAttaque(sink.type),
             contexteCode: ligneCode,
             codeVulnerable: ligneCode,
-            codeSecurise: this.obtenirExempleSecurise(sink.type),
-            metadonneesOWASP,
             ressources,
-            complexiteExploitation: sink.type === 'corps_requete_direct' ? 'FAIBLE' : 'MOYENNE',
-            impactMetier: 'ELEVE',
             cvssScore: sink.severite === 'critique' ? 9.0 : 7.5
         });
 
@@ -482,7 +423,6 @@ export class RegleMongoNoSqlInjection implements RegleSecurite {
 
     private obtenirNomType(type: TypeInjectionNoSql): string {
         switch (type) {
-            case 'operateur_injection':   return 'Injection d\'opérateur MongoDB ($gt, $ne)';
             case 'corps_requete_direct':  return 'Corps de requête passé directement à MongoDB';
             case 'javascript_where':      return 'Injection JavaScript via $where';
             case 'db_eval':               return 'Exécution JavaScript via db.eval()';
@@ -628,98 +568,6 @@ export class RegleMongoNoSqlInjection implements RegleSecurite {
         }
     }
 
-    private obtenirExempleSecurise(type: TypeInjectionNoSql): string {
-        switch (type) {
-            case 'corps_requete_direct':
-                return [
-                    "import mongoSanitize from 'express-mongo-sanitize';",
-                    '',
-                    'app.use(mongoSanitize());',
-                    '',
-                    'async function login(req: Request, res: Response) {',
-                    '    const { username, password } = req.body;',
-                    '    const user = await User.findOne({',
-                    '        username: { $eq: String(username) },',
-                    '    });',
-                    '    if (!user || !await bcrypt.compare(password, user.passwordHash)) {',
-                    '        return res.status(401).json({ error: \'Identifiants invalides\' });',
-                    '    }',
-                    '    res.json({ token: genererToken(user) });',
-                    '}'
-                ].join('\n');
-            case 'mass_assignment_set':
-                return [
-                    'const { nom, email, bio } = req.body;',
-                    '',
-                    'const miseAJour: Partial<IUser> = {};',
-                    'if (typeof nom === \'string\') miseAJour.nom = nom.trim().substring(0, 100);',
-                    'if (typeof email === \'string\') miseAJour.email = email.toLowerCase();',
-                    'if (typeof bio === \'string\') miseAJour.bio = bio.substring(0, 500);',
-                    '',
-                    'await User.updateOne({ _id: userId }, { $set: miseAJour });'
-                ].join('\n');
-            case 'javascript_where':
-                return [
-                    'const minAge = parseInt(req.body.minAge, 10);',
-                    'if (isNaN(minAge) || minAge < 0 || minAge > 150) {',
-                    '    throw new Error(\'Age invalide\');',
-                    '}',
-                    'const users = await User.find({ age: { $gt: minAge } });'
-                ].join('\n');
-            case 'aggregation_injection':
-                return [
-                    'const { categorie, dateDebut } = req.query;',
-                    '',
-                    'const pipeline = [',
-                    '    { $match: {',
-                    '        categorie: { $eq: String(categorie) },',
-                    '        date: { $gte: new Date(String(dateDebut)) }',
-                    '    }},',
-                    '    { $group: { _id: \'$auteur\', total: { $sum: 1 } } },',
-                    '    { $sort: { total: -1 } }',
-                    '];',
-                    'const résultats = await Article.aggregate(pipeline);'
-                ].join('\n');
-            case 'objectid_injection':
-                return [
-                    "import mongoose from 'mongoose';",
-                    '',
-                    'function validerObjectId(id: string): mongoose.Types.ObjectId {',
-                    '    if (!mongoose.isValidObjectId(id)) {',
-                    '        throw new Error(`ID invalide : ${id}`);',
-                    '    }',
-                    '    return new mongoose.Types.ObjectId(id);',
-                    '}',
-                    '',
-                    'const objectId = validerObjectId(req.params.id);',
-                    'const document = await Model.findById(objectId);'
-                ].join('\n');
-            case 'regex_injection':
-                return [
-                    'function échapperRegex(str: string): string {',
-                    '    return str.replace(/[.*+?^${}()|[\\]\\\\]/g, \'\\\\$&\');',
-                    '}',
-                    '',
-                    'const rechercheRaw = String(req.query.search).substring(0, 100);',
-                    'const rechercheÉchappée = échapperRegex(rechercheRaw);',
-                    '',
-                    'const résultats = await Product.find({',
-                    '    nom: { $regex: rechercheÉchappée, $options: \'i\' }',
-                    '});'
-                ].join('\n');
-            default:
-                return [
-                    "import mongoSanitize from 'express-mongo-sanitize';",
-                    "import { z } from 'zod';",
-                    '',
-                    'app.use(mongoSanitize());',
-                    '',
-                    'const schéma = z.object({ /* champs attendus */ });',
-                    'const données = schéma.parse(req.body);'
-                ].join('\n');
-        }
-    }
-
     // ===========================================================================
     // Génération des corrections
     // ===========================================================================
@@ -839,7 +687,7 @@ export class RegleMongoNoSqlInjection implements RegleSecurite {
         });
 
         // Alternative 3 : express-mongo-sanitize middleware
-        if (type === 'corps_requete_direct' || type === 'operateur_injection') {
+        if (type === 'corps_requete_direct') {
             corrections.push({
                 description: 'express-mongo-sanitize : middleware global qui supprime les opérateurs $ et . des entrées',
                 code: [

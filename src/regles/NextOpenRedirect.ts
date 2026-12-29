@@ -1,9 +1,9 @@
 import * as t from '@babel/types';
+import { obtenirNomComplet, obtenirNomMethode } from './noms';
 import {
     ContexteAnalyse,
     Correction,
     creerVulnerabilite,
-    MetadonneesOWASP,
     RessourceApprentissage,
     RegleSecurite,
     Severite,
@@ -27,8 +27,6 @@ type TypeOpenRedirect =
     | 'get_server_side_props_redirect'
     | 'client_router_push'
     | 'client_window_location'
-    | 'nextauth_callback_url'
-    | 'url_protocol_relative'
     | 'new_url_override';
 
 // ---------------------------------------------------------------------------
@@ -153,7 +151,7 @@ export class RegleNextOpenRedirect implements RegleSecurite {
     ): Vulnerabilite[] {
         const vulnerabilites: Vulnerabilite[] = [];
 
-        const nomMethode = this.obtenirNomMethode(appel.callee);
+        const nomMethode = obtenirNomMethode(appel.callee);
         const nomObjet = this.obtenirNomObjet(appel.callee);
 
         // redirect(url) / permanentRedirect(url) importés de next/navigation
@@ -217,7 +215,7 @@ export class RegleNextOpenRedirect implements RegleSecurite {
         contexteNoeud: NoeudAvecContexte,
         contexteAnalyse: ContexteAnalyse
     ): Vulnerabilite | null {
-        const nomMethode = this.obtenirNomMethode(appel.callee);
+        const nomMethode = obtenirNomMethode(appel.callee);
         const nomObjet = this.obtenirNomObjet(appel.callee);
 
         if (nomMethode !== 'redirect' || nomObjet !== 'NextResponse') {
@@ -278,7 +276,7 @@ export class RegleNextOpenRedirect implements RegleSecurite {
         contexteNoeud: NoeudAvecContexte,
         contexteAnalyse: ContexteAnalyse
     ): Vulnerabilite | null {
-        const nomMethode = this.obtenirNomMethode(appel.callee);
+        const nomMethode = obtenirNomMethode(appel.callee);
         const nomObjet = this.obtenirNomObjet(appel.callee);
 
         const methodesRouter = ['push', 'replace'];
@@ -377,7 +375,7 @@ export class RegleNextOpenRedirect implements RegleSecurite {
             return null;
         }
 
-        const nomGauche = this.obtenirNomComplet(assignation.left);
+        const nomGauche = obtenirNomComplet(assignation.left);
 
         // window.location.href, location.href, location.replace
         const sinksLocationDangereux = ['window.location.href', 'location.href', 'document.location.href'];
@@ -411,13 +409,13 @@ export class RegleNextOpenRedirect implements RegleSecurite {
      * Vérifie si un nœud représente un accès à l'en-tête Referer
      */
     private argumentEstReferer(noeud: t.Node): boolean {
-        const nomComplet = this.obtenirNomComplet(noeud).toLowerCase();
+        const nomComplet = obtenirNomComplet(noeud).toLowerCase();
         if (nomComplet.includes('referer') || nomComplet.includes('referrer')) {
             return true;
         }
 
         if (t.isCallExpression(noeud)) {
-            const nom = this.obtenirNomComplet(noeud.callee).toLowerCase();
+            const nom = obtenirNomComplet(noeud.callee).toLowerCase();
             if (nom.includes('get') && noeud.arguments.length > 0) {
                 const arg = noeud.arguments[0];
                 if (t.isStringLiteral(arg) && (arg.value === 'referer' || arg.value === 'referrer')) {
@@ -429,20 +427,6 @@ export class RegleNextOpenRedirect implements RegleSecurite {
         return false;
     }
 
-    // -----------------------------------------------------------------------
-    // Helpers AST
-    // -----------------------------------------------------------------------
-
-    private obtenirNomMethode(callee: t.Node): string {
-        if (t.isIdentifier(callee)) {
-            return callee.name;
-        }
-        if (t.isMemberExpression(callee) && t.isIdentifier(callee.property)) {
-            return callee.property.name;
-        }
-        return '';
-    }
-
     private obtenirNomObjet(callee: t.Node): string {
         if (t.isMemberExpression(callee) && t.isIdentifier(callee.object)) {
             return callee.object.name;
@@ -452,29 +436,6 @@ export class RegleNextOpenRedirect implements RegleSecurite {
             if (t.isIdentifier(objet.object)) {
                 return objet.object.name;
             }
-        }
-        return '';
-    }
-
-    private obtenirNomComplet(noeud: t.Node): string {
-        if (t.isIdentifier(noeud)) {
-            return noeud.name;
-        }
-        if (t.isMemberExpression(noeud)) {
-            const parties: string[] = [];
-            let courant: t.Node = noeud;
-            while (t.isMemberExpression(courant)) {
-                if (t.isIdentifier(courant.property)) {
-                    parties.unshift(courant.property.name);
-                } else if (t.isStringLiteral(courant.property)) {
-                    parties.unshift(courant.property.value);
-                }
-                courant = courant.object;
-            }
-            if (t.isIdentifier(courant)) {
-                parties.unshift(courant.name);
-            }
-            return parties.join('.');
         }
         return '';
     }
@@ -492,32 +453,6 @@ export class RegleNextOpenRedirect implements RegleSecurite {
         severite: Severite,
         cvss: number
     ): Vulnerabilite {
-        const metadonneesOWASP: MetadonneesOWASP = {
-            idOWASP: 'A01:2021',
-            categorieOWASP: 'Contrôle d\'accès défaillant',
-            titreOWASP: 'Redirection vers un site non fiable (Open Redirect)',
-            descriptionOWASP:
-                'Une redirection ouverte se produit lorsqu\'une application redirige les utilisateurs ' +
-                'vers une URL fournie par l\'utilisateur sans valider que cette URL est relative ou ' +
-                'pointe vers un domaine de confiance. OWASP CWE-601.',
-            impactPotentiel:
-                'Phishing sophistiqué utilisant le domaine de confiance de l\'application, ' +
-                'vol de tokens OAuth via le paramètre callback_url, contournement des ' +
-                'politiques CORS, et compromission de flux d\'authentification si le paramètre ' +
-                'de redirection est utilisé après connexion.',
-            vecteurAttaque:
-                'L\'attaquant envoie un lien de phishing utilisant le domaine de l\'application : ' +
-                'https://monsite.com/login?next=https://evil.com. La victime fait confiance au ' +
-                'domaine monsite.com, se connecte, et est redirigée vers evil.com qui vole ses identifiants.',
-            contreMesures: [
-                'Valider que l\'URL de redirection est relative (commence par "/" mais pas "//")`,',
-                'Utiliser une liste blanche de domaines autorisés pour les redirections absolues',
-                'Implémenter une fonction safeRedirect() qui refuse les URLs absolues',
-                'Pour Next.js : vérifier que l\'URL de retour commence par "/" et non par "//"',
-                'Pour NextAuth : configurer le callback redirect pour valider la callbackUrl',
-                'Ne jamais faire confiance à l\'en-tête Referer pour les redirections'
-            ]
-        };
 
         const ressources: RessourceApprentissage[] = [
             {
@@ -566,11 +501,7 @@ export class RegleNextOpenRedirect implements RegleSecurite {
                 'et potentiellement contournement des politiques CORS.',
             scenarioAttaque: this.obtenirScenarioAttaque(type),
             codeVulnerable: ligneCode,
-            codeSecurise: this.obtenirExempleSecurise(type),
-            metadonneesOWASP,
             ressources,
-            complexiteExploitation: 'FAIBLE',
-            impactMetier: 'MOYEN',
             cvssScore: cvss
         });
 
@@ -790,8 +721,6 @@ export class RegleNextOpenRedirect implements RegleSecurite {
             get_server_side_props_redirect: 'getServerSideProps redirect avec URL utilisateur',
             client_router_push: 'router.push() avec URL utilisateur côté client',
             client_window_location: 'window.location.href avec URL utilisateur',
-            nextauth_callback_url: 'NextAuth callbackUrl sans validation de domaine',
-            url_protocol_relative: 'URL relative au protocole ("//evil.com")',
             new_url_override: 'new URL(userInput, base) — override possible de la base'
         };
         return libelles[type] ?? type;
@@ -806,8 +735,6 @@ export class RegleNextOpenRedirect implements RegleSecurite {
             get_server_side_props_redirect: 90,
             client_router_push: 72,
             client_window_location: 85,
-            nextauth_callback_url: 80,
-            url_protocol_relative: 95,
             new_url_override: 88
         };
         return confiances[type] ?? 80;
@@ -1033,9 +960,8 @@ export class RegleNextOpenRedirect implements RegleSecurite {
     // Interface RegleSecurite — genererCorrection
     // -----------------------------------------------------------------------
 
-    genererCorrection(vulnerabilite: Vulnerabilite, proprieteDangereuse?: any): Correction | null {
-        const type = (proprieteDangereuse as TypeOpenRedirect | undefined)
-            ?? this.inferrerTypeDepuisMessage(vulnerabilite.message);
+    genererCorrection(_vulnerabilite: Vulnerabilite, proprieteDangereuse?: any): Correction | null {
+        const type = proprieteDangereuse as TypeOpenRedirect;
 
         if (type === 'middleware_nextresponse_redirect' || type === 'middleware_referer_redirect') {
             return {
@@ -1089,31 +1015,6 @@ export class RegleNextOpenRedirect implements RegleSecurite {
             code: this.obtenirExempleSecurise('api_route_res_redirect'),
             type: 'remplacement'
         };
-    }
-
-    private inferrerTypeDepuisMessage(message: string): TypeOpenRedirect {
-        if (message.includes('NextResponse') || message.includes('middleware')) {
-            if (message.includes('Referer') || message.includes('referer')) {
-                return 'middleware_referer_redirect';
-            }
-            if (message.includes('new URL')) {
-                return 'new_url_override';
-            }
-            return 'middleware_nextresponse_redirect';
-        }
-        if (message.includes('getServerSideProps') || message.includes('destination')) {
-            return 'get_server_side_props_redirect';
-        }
-        if (message.includes('router.push') || message.includes('router.replace')) {
-            return 'client_router_push';
-        }
-        if (message.includes('window.location') || message.includes('location.href')) {
-            return 'client_window_location';
-        }
-        if (message.includes('new URL')) {
-            return 'new_url_override';
-        }
-        return 'api_route_res_redirect';
     }
 }
 

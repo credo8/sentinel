@@ -39,8 +39,6 @@ suite('Vulnerabilite Helpers', () => {
             codeVulnerable: 'x',
             ignoree: false,
             dateDetection: new Date('2026-01-01T00:00:00.000Z'),
-            complexiteExploitation: 'MOYENNE' as const,
-            impactMetier: 'MOYEN' as const
         };
         const hash1 = genererHashVulnerabilite(base);
         const hash2 = genererHashVulnerabilite({ ...base });
@@ -67,8 +65,6 @@ suite('Vulnerabilite Helpers', () => {
             codeVulnerable: 'x',
             ignoree: false,
             dateDetection: new Date('2026-01-01T00:00:00.000Z'),
-            complexiteExploitation: 'MOYENNE' as const,
-            impactMetier: 'MOYEN' as const
         };
 
         const hashBase = genererHashVulnerabilite(base);
