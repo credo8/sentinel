@@ -28,25 +28,11 @@ interface _EvenementsPanneau {
 }
 
 /**
- * Configuration du panneau
- */
-interface ConfigurationPanneau {
-    theme: 'sombre' | 'clair' | 'auto';
-    afficherGraphiques: boolean;
-    afficherStatistiques: boolean;
-    afficherHistorique: boolean;
-    rafraichissementAuto: boolean;
-    intervalleRafraichissement: number; // secondes
-}
-
-/**
  * Panneau de securite Sentinel
  * Interface webview complete pour visualiser et grer les vulnerabilites
  */
 export class PanneauSecurite implements vscode.WebviewViewProvider {
-    private panneau: vscode.WebviewPanel | undefined;
-    /** Webviews ouvertes : onglet et vue latérale */
-    private readonly webviews = new Set<vscode.Webview>();
+    private webview: vscode.Webview | undefined;
     private donnees: DonneesPanneauSecurite;
     private vulnerabilitesParFichier: Map<string, Vulnerabilite[]> = new Map();
     private vulnerabilitesCorrigees: Map<string, Vulnerabilite> = new Map();
@@ -54,10 +40,6 @@ export class PanneauSecurite implements vscode.WebviewViewProvider {
     private historiqueEvenements: DonneesPanneauSecurite['historique'] = [];
     private analyseInitialeTerminee = false;
     private onRafraichirCallback?: () => Promise<void>;
-    private configuration: ConfigurationPanneau;
-    private intervalleRafraichissement: NodeJS.Timeout | undefined;
-    private abonnementConfiguration: vscode.Disposable | undefined;
-    private abonnementModifications: vscode.Disposable | undefined;
     private contexteExtension?: vscode.ExtensionContext;
     private readonly clePersistenceTriage = 'sentinel.triageState.v1';
     private readonly clePersistenceUIPrefs = 'sentinel.dashboardPrefs.v1';
@@ -71,62 +53,30 @@ export class PanneauSecurite implements vscode.WebviewViewProvider {
     constructor(contexteExtension?: vscode.ExtensionContext) {
         this.contexteExtension = contexteExtension;
         this.donnees = this.creerDonneesVides();
-        this.configuration = this.chargerConfiguration();
         this.chargerEtatTriagePersistant();
         this.chargerPreferencesUIPersistantes();
-        
-        // Initialiser les abonnements
-        this.initialiserAbonnements();
     }
 
     /**
-     * Affiche le panneau de securite
+     * Montre le tableau de bord dans la barre latérale, son unique emplacement
      */
     afficher(): void {
-        if (this.panneau) {
-            this.panneau.reveal();
-            this.calculerDonnees();
-            this.envoyerDonneesAuWebview();
-            return;
-        }
-
-        // Creer le panneau webview
-        this.panneau = vscode.window.createWebviewPanel(
-            'sentinelPanneauSecurite',
-            'Tableau de Bord Sentinel',
-            vscode.ViewColumn.Two,
-            { retainContextWhenHidden: true }
-        );
-        const { webview } = this.panneau;
-        this.installerWebview(webview);
-
-        // Configurer la fermeture
-        this.panneau.onDidDispose(() => {
-            this.panneau = undefined;
-            this.webviews.delete(webview);
-            this.arreterRafraichissementAuto();
-        });
-
-        // Demarrer le rafraichissement auto si configure
-        if (this.configuration.rafraichissementAuto) {
-            this.demarrerRafraichissementAuto();
-        }
+        void vscode.commands.executeCommand('sentinel.panneauSecurite.focus');
     }
 
     /**
      * Remplit la vue de la barre latérale (appelé par VS Code)
      */
     resolveWebviewView(vue: vscode.WebviewView): void {
-        this.installerWebview(vue.webview);
-        vue.onDidDispose(() => this.webviews.delete(vue.webview));
-    }
-
-    private installerWebview(webview: vscode.Webview): void {
+        const { webview } = vue;
         const media = vscode.Uri.joinPath(this.contexteExtension!.extensionUri, 'media');
         webview.options = { enableScripts: true, localResourceRoots: [media] };
         this.configurerMessages(webview);
         webview.html = this.obtenirHTML(webview, media);
-        this.webviews.add(webview);
+        this.webview = webview;
+        vue.onDidDispose(() => { this.webview = undefined; });
+        // Masquée, la vue ne reçoit rien : la remettre à jour quand elle revient
+        vue.onDidChangeVisibility(() => { if (vue.visible) { this.envoyerDonneesAuWebview(); } });
     }
 
     /**
@@ -363,20 +313,6 @@ export class PanneauSecurite implements vscode.WebviewViewProvider {
      * Nettoie les ressources
      */
     dispose(): void {
-        if (this.panneau) {
-            this.panneau.dispose();
-        }
-        
-        this.arreterRafraichissementAuto();
-        
-        if (this.abonnementConfiguration) {
-            this.abonnementConfiguration.dispose();
-        }
-        
-        if (this.abonnementModifications) {
-            this.abonnementModifications.dispose();
-        }
-        
         this.vulnerabilitesParFichier.clear();
         this.vulnerabilitesCorrigees.clear();
         this.etatsTriageParHash.clear();
@@ -535,23 +471,25 @@ export class PanneauSecurite implements vscode.WebviewViewProvider {
 </head>
 <body>
     <header>
-        <div class="score" title="Score de sécurité, calculé sur les problèmes à traiter"><span id="score">–</span><small> /100</small></div>
-        <div class="verdict" role="status"><h1 id="titre">Chargement…</h1><p id="resume"></p></div>
-        <div class="boutons">
-            <button class="principal" id="analyser" data-action="analyser">Analyser</button>
-            <button class="secondaire" id="corriger-tout" data-action="corriger-tout" disabled>Tout corriger</button>
+        <div class="bilan" id="bilan" role="status"><div><h1>Chargement…</h1></div></div>
+        <div class="avancement" id="avancement" hidden><div></div></div>
+        <div class="outils">
+            <button class="principal" id="corriger-tout" data-action="corriger-tout" hidden>Tout corriger</button>
+            <button class="secondaire" id="analyser" data-action="analyser"><span>Réanalyser</span></button>
             <button class="secondaire" data-action="exporter">Exporter</button>
         </div>
     </header>
-    <div class="severites" id="severites" role="group" aria-label="Filtrer par sévérité"></div>
-    <div class="barre">
-        <select id="vue" aria-label="État des problèmes"></select>
-        <input type="search" id="recherche" placeholder="Rechercher" aria-label="Rechercher un problème">
-    </div>
+    <div class="filtres" id="vues" role="group" aria-label="État des problèmes" hidden></div>
+    <div class="filtres" id="severites" role="group" aria-label="Filtrer par sévérité" hidden></div>
+    <label class="recherche" id="zone-recherche" hidden>
+        <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.200"/><path d="m10.200 10.200 3.300 3.300"/></svg>
+        <input type="search" id="recherche" placeholder="Rechercher un problème ou un fichier" aria-label="Rechercher">
+    </label>
     <main id="liste"></main>
+    <div class="annuler" id="annuler" role="status" hidden><span></span><button class="secondaire">Annuler</button></div>
     <section class="annexe">
-        <details><summary>Conseils</summary><ul id="conseils"></ul></details>
-        <details><summary>Historique</summary><ul id="historique"></ul></details>
+        <details><summary>Conseils pour ce projet</summary><ul id="conseils"></ul></details>
+        <details id="zone-historique" hidden><summary>Historique</summary><ul id="historique"></ul></details>
     </section>
     <footer>Sentinel, développé par DOSSEH Crédel et TOGBEDJI Jude</footer>
     <script nonce="${nonce}" src="${uri('panneau.js')}"></script>
@@ -568,9 +506,7 @@ export class PanneauSecurite implements vscode.WebviewViewProvider {
             const uri = this.convertirCheminEnUri(fichier);
             chemins[fichier] = uri ? vscode.workspace.asRelativePath(uri) : fichier;
         }
-        for (const webview of this.webviews) {
-            void webview.postMessage({ type: 'update-data', data: { ...this.donnees, chemins, analysee: this.analyseInitialeTerminee } });
-        }
+        void this.webview?.postMessage({ type: 'update-data', data: { ...this.donnees, chemins, analysee: this.analyseInitialeTerminee } });
     }
 
     /**
@@ -1114,66 +1050,4 @@ export class PanneauSecurite implements vscode.WebviewViewProvider {
             preferencesUI: { ...this.preferencesUI }
         };
     }
-
-    /**
-     * Charge la configuration depuis VSCode
-     */
-    private chargerConfiguration(): ConfigurationPanneau {
-        const config = vscode.workspace.getConfiguration('sentinel.panneau');
-        
-        return {
-            theme: config.get('theme', 'auto') as 'sombre' | 'clair' | 'auto',
-            afficherGraphiques: config.get('afficherGraphiques', true),
-            afficherStatistiques: config.get('afficherStatistiques', true),
-            afficherHistorique: config.get('afficherHistorique', false),
-            rafraichissementAuto: config.get('rafraichissementAuto', true),
-            intervalleRafraichissement: config.get('intervalleRafraichissement', 30)
-        };
-    }
-
-
-    /**
-     * Initialise les abonnements aux evenements
-     */
-    private initialiserAbonnements(): void {
-        // Configuration
-        this.abonnementConfiguration = vscode.workspace.onDidChangeConfiguration(e => {
-            if (e.affectsConfiguration('sentinel.panneau')) {
-                this.configuration = this.chargerConfiguration();
-                this.rafraichir();
-            }
-        });
-        
-        // Modifications de documents
-        this.abonnementModifications = vscode.workspace.onDidChangeTextDocument(() => {
-            // On pourrait rafrachir automatiquement ici
-        });
-    }
-
-    /**
-     * Dmarre le rafrachissement automatique
-     */
-    private demarrerRafraichissementAuto(): void {
-        this.arreterRafraichissementAuto();
-        
-        this.intervalleRafraichissement = setInterval(() => {
-            this.rafraichir();
-        }, this.configuration.intervalleRafraichissement * 1000);
-    }
-
-    /**
-     * Arrte le rafrachissement automatique
-     */
-    private arreterRafraichissementAuto(): void {
-        if (this.intervalleRafraichissement) {
-            clearInterval(this.intervalleRafraichissement);
-            this.intervalleRafraichissement = undefined;
-        }
-    }
 }
-
-
-
-
-
-

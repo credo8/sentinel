@@ -279,43 +279,6 @@
           },
           "description": "Arguments additionnels passes a Semgrep."
         },
-        "sentinel.panneau.theme": {
-          "type": "string",
-          "default": "auto",
-          "enum": [
-            "sombre",
-            "clair",
-            "auto"
-          ],
-          "description": "Theme du panneau de securite."
-        },
-        "sentinel.panneau.afficherGraphiques": {
-          "type": "boolean",
-          "default": true,
-          "description": "Afficher les graphiques dans le panneau."
-        },
-        "sentinel.panneau.afficherStatistiques": {
-          "type": "boolean",
-          "default": true,
-          "description": "Afficher les statistiques detaillees."
-        },
-        "sentinel.panneau.afficherHistorique": {
-          "type": "boolean",
-          "default": false,
-          "description": "Afficher l'historique des actions dans le panneau."
-        },
-        "sentinel.panneau.rafraichissementAuto": {
-          "type": "boolean",
-          "default": true,
-          "description": "Activer le rafraichissement automatique du panneau."
-        },
-        "sentinel.panneau.intervalleRafraichissement": {
-          "type": "number",
-          "default": 30,
-          "minimum": 5,
-          "maximum": 600,
-          "description": "Intervalle de rafraichissement (secondes)."
-        },
         "sentinel.hover.format": {
           "type": "string",
           "default": "riche",
