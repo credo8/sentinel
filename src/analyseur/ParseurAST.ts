@@ -131,15 +131,15 @@ export class ParseurAST {
     }
     
     /**
-     * Extrait tous les nœuds d'un type spécifique avec contexte
+     * Extrait en un seul parcours tous les nœuds d'un ou plusieurs types, avec leur contexte
      */
-    extraireNoeudsAvecContexte(ast: t.File, typeNoeud: string): NoeudAvecContexte[] {
+    extraireNoeudsAvecContexte(ast: t.File, ...types: string[]): NoeudAvecContexte[] {
         const noeuds: NoeudAvecContexte[] = [];
         const self = this;
 
         traverse(ast, {
             enter(chemin) {
-                if (chemin.node.type === typeNoeud) {
+                if (types.includes(chemin.node.type)) {
                     const parents: t.Node[] = [];
                     let parentChemin: NodePath<t.Node> | null = chemin.parentPath;
                     
@@ -427,7 +427,6 @@ export class ParseurAST {
      * Génère un AST modifié avec des transformations
      */
     transformerAST(ast: t.File, transformations: Array<(noeud: t.Node) => t.Node | null>): t.File {
-        const nouvelAST = babelParser.parse('', OPTIONS_PARSING);
         
         traverse(ast, {
             enter(chemin) {

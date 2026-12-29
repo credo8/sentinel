@@ -8,29 +8,6 @@ import {
 } from '../types/Vulnerabilite';
 
 /**
- * Configuration d'affichage des diagnostics
- */
-interface ConfigurationDiagnostics {
-    couleurs: {
-        critique: string;
-        haute: string;
-        moyenne: string;
-        basse: string;
-    };
-    icones: {
-        critique: string;
-        haute: string;
-        moyenne: string;
-        basse: string;
-    };
-    afficherLignes: boolean;
-    afficherBordure: boolean;
-    taillePolice: number;
-    animationNouveau: boolean;
-    delaiAnimation: number;
-}
-
-/**
  * Etat d'un diagnostic
  */
 interface EtatDiagnostic {
@@ -49,7 +26,6 @@ interface EtatDiagnostic {
 export class GestionnaireDiagnostics {
     private collectionDiagnostics: vscode.DiagnosticCollection;
     private diagnosticsParFichier: Map<string, EtatDiagnostic[]> = new Map();
-    private configuration: ConfigurationDiagnostics;
     private abonnementConfiguration: vscode.Disposable | undefined;
     private barreEtat: vscode.StatusBarItem;
     
@@ -59,8 +35,6 @@ export class GestionnaireDiagnostics {
 
     constructor() {
         this.collectionDiagnostics = vscode.languages.createDiagnosticCollection('sentinel');
-        this.configuration = this.chargerConfiguration();
-        
         // Creer la barre d'Etat
         this.barreEtat = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 90);
         this.barreEtat.text = '$(shield) 0';
@@ -71,7 +45,6 @@ export class GestionnaireDiagnostics {
         // S'abonner aux changements de configuration
         this.abonnementConfiguration = vscode.workspace.onDidChangeConfiguration(e => {
             if (e.affectsConfiguration('sentinel')) {
-                this.configuration = this.chargerConfiguration();
                 this.rafraichirTousDiagnostics();
             }
         });
@@ -123,8 +96,6 @@ export class GestionnaireDiagnostics {
         // Mettre a jour la barre d'Etat
         this.mettreAJourBarreEtat();
         
-        // emettre un evenement de mise a jour
-        this.emettreEvenementMiseAJour(uri, diagnostics.length);
     }
 
     /**
@@ -319,8 +290,6 @@ export class GestionnaireDiagnostics {
             return;
         }
         
-        // Animer le diagnostic (changement de couleur temporaire)
-        this.animerDiagnostic(diagnostic);
         
         // Centrer l'editeur sur la vulnerabilite
         this.centrerSurDiagnostic(uri, diagnostic.diagnostic.range);
@@ -563,42 +532,6 @@ export class GestionnaireDiagnostics {
     }
 
     /**
-     * Anime un diagnostic (changement de couleur temporaire)
-     */
-    private animerDiagnostic(etatDiagnostic: EtatDiagnostic): void {
-        if (!this.configuration.animationNouveau) {
-            return;
-        }
-        
-        const diagnosticOriginal = etatDiagnostic.diagnostic;
-        
-        // Temporairement changer la severite pour creer un effet visuel
-        setTimeout(() => {
-            // Creer un nouveau diagnostic avec severite diffrente
-            const diagnosticAnime = new vscode.Diagnostic(
-                diagnosticOriginal.range,
-                diagnosticOriginal.message,
-                vscode.DiagnosticSeverity.Error // Plus visible
-            );
-            
-            diagnosticAnime.source = diagnosticOriginal.source;
-            diagnosticAnime.code = diagnosticOriginal.code;
-            diagnosticAnime.tags = diagnosticOriginal.tags;
-            
-            // Remplacer temporairement
-            etatDiagnostic.diagnostic = diagnosticAnime;
-            etatDiagnostic.dateDerniereModif = new Date();
-            
-            // Restaurer apres un delai
-            setTimeout(() => {
-                etatDiagnostic.diagnostic = diagnosticOriginal;
-                etatDiagnostic.dateDerniereModif = new Date();
-            }, this.configuration.delaiAnimation);
-            
-        }, 100);
-    }
-
-    /**
      * Centre l'editeur sur un diagnostic
      */
     private centrerSurDiagnostic(uri: vscode.Uri, range: vscode.Range): void {
@@ -689,33 +622,6 @@ export class GestionnaireDiagnostics {
     }
 
     /**
-     * Charge la configuration depuis les parametres VSCode
-     */
-    private chargerConfiguration(): ConfigurationDiagnostics {
-        const config = vscode.workspace.getConfiguration('sentinel.diagnostics');
-        
-        return {
-            couleurs: {
-                critique: config.get('couleurCritique', '#ff4444'),
-                haute: config.get('couleurHaute', '#ffaa00'),
-                moyenne: config.get('couleurMoyenne', '#44aaff'),
-                basse: config.get('couleurBasse', '#888888')
-            },
-            icones: {
-                critique: config.get('iconeCritique', '$(error)'),
-                haute: config.get('iconeHaute', '$(warning)'),
-                moyenne: config.get('iconeMoyenne', '$(info)'),
-                basse: config.get('iconeBasse', '$(eye)')
-            },
-            afficherLignes: config.get('afficherLignes', true),
-            afficherBordure: config.get('afficherBordure', true),
-            taillePolice: config.get('taillePolice', 12),
-            animationNouveau: config.get('animationNouveau', true),
-            delaiAnimation: config.get('delaiAnimation', 1000)
-        };
-    }
-
-    /**
      * Obtient la severite minimale depuis la configuration
      */
     private obtenirSeveriteMinimaleConfig(): Severite {
@@ -743,13 +649,6 @@ export class GestionnaireDiagnostics {
         // Pour simplifier, on retourne toujours 'stable'
         // Dans une implementation reelle, on comparerait avec l'Etat precedent
         return 'stable';
-    }
-
-    /**
-     * emet un evenement de mise a jour
-     */
-    private emettreEvenementMiseAJour(_uri: vscode.Uri, _count: number): void {
-        // réservé pour notifier d'autres composants
     }
 
     /**

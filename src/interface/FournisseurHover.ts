@@ -6,11 +6,6 @@ interface ConfigurationHover {
     afficherImpact: boolean;
     afficherScenario: boolean;
     afficherCorrection: boolean;
-    afficherRessources: boolean;
-    maxHauteur: number;
-    maxLargeur: number;
-    delaiApparition: number;
-    animation: boolean;
 }
 
 export class FournisseurHover implements vscode.HoverProvider {
@@ -572,12 +567,7 @@ export class FournisseurHover implements vscode.HoverProvider {
             format: config.get('format', 'riche') as 'riche' | 'simple' | 'compact',
             afficherImpact: config.get('afficherImpact', true),
             afficherScenario: config.get('afficherScenario', true),
-            afficherCorrection: config.get('afficherCorrection', true),
-            afficherRessources: config.get('afficherRessources', true),
-            maxHauteur: config.get('maxHauteur', 400),
-            maxLargeur: config.get('maxLargeur', 600),
-            delaiApparition: config.get('delaiApparition', 100),
-            animation: config.get('animation', true)
+            afficherCorrection: config.get('afficherCorrection', true)
         };
     }
 

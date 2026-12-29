@@ -86,12 +86,6 @@ function initialiserComposants(context: vscode.ExtensionContext): void {
     fournisseurActionsCode = new FournisseurActionsCode();
     panneauSecurite = new PanneauSecurite(context);
     clientSemgrep = new ClientSemgrep();
-
-    const configuration = vscode.workspace.getConfiguration('sentinel');
-    const reglesActives = configuration.get<string[]>('reglesActives', []);
-    if (gestionnaireRegles) {
-        gestionnaireRegles.activerRegles(reglesActives);
-    }
 }
 
 function enregistrerCommandes(context: vscode.ExtensionContext): void {
@@ -144,6 +138,13 @@ function configurerAnalyseAutomatique(): void {
     }
 }
 
+/** Écrit dans le projet ouvert, jamais dans les réglages personnels ; sans projet, le choix vaut pour la session */
+async function enregistrerReglage(cle: string, valeur: unknown): Promise<void> {
+    if (vscode.workspace.workspaceFolders?.length) {
+        await vscode.workspace.getConfiguration('sentinel').update(cle, valeur, vscode.ConfigurationTarget.Workspace);
+    }
+}
+
 function activerAnalyseAutomatique(silencieux = false): void {
     if (abonnementAnalyseAuto) {
         if (!silencieux) {
@@ -167,7 +168,7 @@ function activerAnalyseAutomatique(silencieux = false): void {
     });
 
     if (!silencieux) {
-        vscode.workspace.getConfiguration('sentinel').update('activationAutomatique', true, vscode.ConfigurationTarget.Global)
+        enregistrerReglage('activationAutomatique', true)
             .then(() => {
                 vscode.window.showInformationMessage('Sentinel: Analyse automatique activée');
             }, (erreur) => {
@@ -188,7 +189,7 @@ function desactiverAnalyseAutomatique(): void {
         delaiAnalyse = undefined;
     }
 
-    vscode.workspace.getConfiguration('sentinel').update('activationAutomatique', false, vscode.ConfigurationTarget.Global)
+    enregistrerReglage('activationAutomatique', false)
         .then(() => {
             vscode.window.showInformationMessage('Sentinel: Analyse automatique desactivée');
         }, (erreur) => {
@@ -709,17 +710,18 @@ async function appliquerToutesCorrections(
     return resultat;
 }
 
-async function desactiverRegle(idRegle: string): Promise<void> {
-    const configuration = vscode.workspace.getConfiguration('sentinel');
-    const reglesActives = configuration.get<string[]>('reglesActives', []);
-    const prochainEtat = reglesActives.filter(id => id !== idRegle);
+async function desactiverRegle(idDemande?: string): Promise<void> {
+    if (!gestionnaireRegles) { return; }
+    const idRegle = idDemande ?? (await vscode.window.showQuickPick(
+        gestionnaireRegles.obtenirReglesActivesObjets().map((r) => ({ label: r.nom, description: r.id })),
+        { placeHolder: 'Règle à désactiver dans ce projet' }
+    ))?.description;
+    if (!idRegle) { return; }
 
-    if (gestionnaireRegles) {
-        gestionnaireRegles.desactiverRegle(idRegle);
-    }
-
-    await configuration.update('reglesActives', prochainEtat, vscode.ConfigurationTarget.Workspace);
-    vscode.window.showInformationMessage(`Regle desactivée: ${idRegle}`);
+    gestionnaireRegles.desactiverRegle(idRegle);
+    const reglesActives = vscode.workspace.getConfiguration('sentinel').get<string[]>('reglesActives', []);
+    await enregistrerReglage('reglesActives', reglesActives.filter((id) => id !== idRegle));
+    vscode.window.showInformationMessage(`Sentinel : règle désactivée (${idRegle})`);
 
     const actif = vscode.window.activeTextEditor?.document;
     if (actif) {
@@ -737,7 +739,7 @@ async function analyserDocumentComplet(
     let resultatsSemgrep: Vulnerabilite[] = [];
 
     const configSemgrep = vscode.workspace.getConfiguration('sentinel.semgrep');
-    const semgrepActif = configSemgrep.get<boolean>('activer', false) || configSemgrep.get<boolean>('enabled', false);
+    const semgrepActif = configSemgrep.get<boolean>('enabled', false);
     const modeExecution = configSemgrep.get<string>('executionMode', 'manual');
     const source = options?.source || 'manual';
 

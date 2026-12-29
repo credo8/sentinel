@@ -13,21 +13,6 @@ import {
 } from '../types/Vulnerabilite';
 
 /**
- * evenements du panneau de securite
- */
-interface _EvenementsPanneau {
-    'rafraichir': void;
-    'exporter': { format: 'json' | 'html' | 'csv' };
-    'filtrer': { severite?: Severite; categorie?: string };
-    'corriger-tout': void;
-    'naviguer-vers': { fichier: string; ligne: number };
-    'changer-statut': { id: string; statut: StatutTriageVulnerabilite };
-    'toggle-faux-positif': { id: string; valeur: boolean };
-    'changer-vue-triage': { vue: 'actives' | 'faux_positifs' | 'acceptees' | 'corrigees' };
-    'sauvegarder-preferences-ui': PreferencesUIPanneau;
-}
-
-/**
  * Panneau de securite Sentinel
  * Interface webview complete pour visualiser et grer les vulnerabilites
  */

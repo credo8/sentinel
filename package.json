@@ -1,7 +1,7 @@
 {
   "name": "sentinel",
   "displayName": "Sentinel - Analyseur de Sécurité",
-  "description": "Extension VSCode pour la détection et correction temps réel des vulnérabilités de sécurité dans le code",
+  "description": "Détecte, explique et corrige les failles de sécurité JavaScript et TypeScript pendant que vous codez : Next.js, NestJS, Prisma et applications d'IA.",
   "version": "0.1.0",
   "publisher": "dosseh-togbedji",
   "author": "DOSSEH Crédel & TOGBEDJI Jude",
@@ -16,22 +16,25 @@
   ],
   "keywords": [
     "security",
+    "sast",
     "vulnerability",
     "owasp",
-    "sast",
-    "code analysis",
-    "javascript",
-    "typescript"
+    "nextjs",
+    "nestjs",
+    "prisma",
+    "llm",
+    "prompt injection",
+    "sarif"
   ],
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/dosseh-togbedji/sentinel-vscode"
+    "url": "https://github.com/credo8/sentinel.git"
   },
   "bugs": {
-    "url": "https://github.com/dosseh-togbedji/sentinel-vscode/issues"
+    "url": "https://github.com/credo8/sentinel/issues"
   },
-  "homepage": "https://github.com/dosseh-togbedji/sentinel-vscode#readme",
+  "homepage": "https://github.com/credo8/sentinel#readme",
   "activationEvents": [
     "onLanguage:javascript",
     "onLanguage:typescript",
@@ -133,14 +136,14 @@
         "sentinel.activationAutomatique": {
           "type": "boolean",
           "default": true,
-          "description": "Activer l'analyse automatique pendant la frappe"
+          "description": "Analyser le code pendant la frappe."
         },
         "sentinel.delaiAnalyse": {
           "type": "number",
           "default": 500,
           "minimum": 100,
           "maximum": 5000,
-          "description": "Delai en millisecondes avant analyse apres frappe"
+          "description": "Délai en millisecondes entre la dernière frappe et l'analyse."
         },
         "sentinel.reglesActives": {
           "type": "array",
@@ -159,15 +162,10 @@
             "next-open-redirect",
             "nest-validation-manquante"
           ],
-          "description": "Liste des regles de securite activees",
+          "description": "Règles de sécurité utilisées. Retirez un identifiant pour couper la règle.",
           "items": {
             "type": "string"
           }
-        },
-        "sentinel.configurationRegles": {
-          "type": "string",
-          "default": "[]",
-          "description": "Configuration interne serialisee des regles Sentinel."
         },
         "sentinel.severiteMinimale": {
           "type": "string",
@@ -178,12 +176,7 @@
             "MOYENNE",
             "BASSE"
           ],
-          "description": "Severite minimale pour afficher les vulnerabilites"
-        },
-        "sentinel.activerCorrectionAuto": {
-          "type": "boolean",
-          "default": true,
-          "description": "Activer les suggestions de correction automatique"
+          "description": "Sévérité à partir de laquelle un problème est affiché."
         },
         "sentinel.ignorerFichiers": {
           "type": "array",
@@ -193,7 +186,7 @@
             "**/dist/**",
             "**/build/**"
           ],
-          "description": "Modeles globaux pour ignorer des fichiers",
+          "description": "Fichiers à ne pas analyser (motifs glob).",
           "items": {
             "type": "string"
           }
@@ -201,17 +194,12 @@
         "sentinel.dossierReglesExternes": {
           "type": "string",
           "default": "",
-          "description": "Chemin vers un dossier de regles externes JS/CJS/MJS"
-        },
-        "sentinel.semgrep.activer": {
-          "type": "boolean",
-          "default": false,
-          "description": "Activer l'integration Semgrep (desactive par defaut)."
+          "description": "Dossier de règles JavaScript supplémentaires. Leur code est exécuté : n'indiquez qu'un dossier de confiance."
         },
         "sentinel.semgrep.enabled": {
           "type": "boolean",
           "default": false,
-          "description": "Activer l'analyse Semgrep en complement des regles internes."
+          "description": "Compléter l'analyse avec Semgrep."
         },
         "sentinel.semgrep.executionMode": {
           "type": "string",
@@ -220,27 +208,27 @@
             "manual",
             "auto"
           ],
-          "description": "Mode d'execution Semgrep: manual = lance uniquement via analyses manuelles/commande, auto = lance aussi pendant analyse automatique."
+          "description": "« manual » : Semgrep seulement lors des analyses demandées ; « auto » : aussi pendant la frappe."
         },
         "sentinel.semgrep.runOnManualAnalysis": {
           "type": "boolean",
           "default": true,
-          "description": "En mode manual, executer Semgrep lors des analyses manuelles (fichier/projet)."
+          "description": "En mode « manual », lancer Semgrep lors des analyses demandées (fichier ou projet)."
         },
         "sentinel.semgrep.autoInstall": {
           "type": "boolean",
           "default": true,
-          "description": "Installer Semgrep automatiquement si absent."
+          "description": "Installer Semgrep s'il est absent."
         },
         "sentinel.semgrep.updateRules": {
           "type": "boolean",
           "default": true,
-          "description": "Tenter de mettre a jour les regles Semgrep au demarrage."
+          "description": "Mettre à jour les règles Semgrep au démarrage."
         },
         "sentinel.semgrep.customRulesPath": {
           "type": "string",
           "default": "",
-          "description": "Chemin vers un ruleset Semgrep personnalise."
+          "description": "Fichier ou dossier de règles Semgrep personnalisées."
         },
         "sentinel.semgrep.severityFilter": {
           "type": "array",
@@ -258,21 +246,21 @@
               "BASSE"
             ]
           },
-          "description": "Filtre de severite applique aux resultats Semgrep."
+          "description": "Sévérités conservées dans les résultats Semgrep."
         },
         "sentinel.semgrep.timeout": {
           "type": "number",
           "default": 30,
           "minimum": 5,
           "maximum": 300,
-          "description": "Timeout Semgrep en secondes."
+          "description": "Durée maximale d'une analyse Semgrep, en secondes."
         },
         "sentinel.semgrep.maxMemory": {
           "type": "number",
           "default": 4096,
           "minimum": 512,
           "maximum": 16384,
-          "description": "Memoire max Semgrep en MB."
+          "description": "Mémoire maximale de Semgrep, en Mo."
         },
         "sentinel.semgrep.additionalArgs": {
           "type": "array",
@@ -280,7 +268,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Arguments additionnels passes a Semgrep."
+          "description": "Arguments supplémentaires passés à Semgrep."
         },
         "sentinel.hover.format": {
           "type": "string",
@@ -290,125 +278,52 @@
             "simple",
             "compact"
           ],
-          "description": "Format d'affichage des hover Sentinel."
+          "description": "Niveau de détail des explications au survol."
         },
         "sentinel.hover.afficherImpact": {
           "type": "boolean",
-          "default": true
+          "default": true,
+          "description": "Montrer les conséquences possibles au survol."
         },
         "sentinel.hover.afficherScenario": {
           "type": "boolean",
-          "default": true
+          "default": true,
+          "description": "Montrer un exemple d'attaque au survol."
         },
         "sentinel.hover.afficherCorrection": {
           "type": "boolean",
-          "default": true
-        },
-        "sentinel.hover.afficherRessources": {
-          "type": "boolean",
-          "default": true
-        },
-        "sentinel.hover.maxHauteur": {
-          "type": "number",
-          "default": 400
-        },
-        "sentinel.hover.maxLargeur": {
-          "type": "number",
-          "default": 600
-        },
-        "sentinel.hover.delaiApparition": {
-          "type": "number",
-          "default": 100
-        },
-        "sentinel.hover.animation": {
-          "type": "boolean",
-          "default": true
-        },
-        "sentinel.diagnostics.couleurCritique": {
-          "type": "string",
-          "default": "#ff4444"
-        },
-        "sentinel.diagnostics.couleurHaute": {
-          "type": "string",
-          "default": "#ffaa00"
-        },
-        "sentinel.diagnostics.couleurMoyenne": {
-          "type": "string",
-          "default": "#44aaff"
-        },
-        "sentinel.diagnostics.couleurBasse": {
-          "type": "string",
-          "default": "#888888"
-        },
-        "sentinel.diagnostics.iconeCritique": {
-          "type": "string",
-          "default": "$(error)"
-        },
-        "sentinel.diagnostics.iconeHaute": {
-          "type": "string",
-          "default": "$(warning)"
-        },
-        "sentinel.diagnostics.iconeMoyenne": {
-          "type": "string",
-          "default": "$(info)"
-        },
-        "sentinel.diagnostics.iconeBasse": {
-          "type": "string",
-          "default": "$(eye)"
-        },
-        "sentinel.diagnostics.afficherLignes": {
-          "type": "boolean",
-          "default": true
-        },
-        "sentinel.diagnostics.afficherBordure": {
-          "type": "boolean",
-          "default": true
-        },
-        "sentinel.diagnostics.taillePolice": {
-          "type": "number",
-          "default": 12
-        },
-        "sentinel.diagnostics.animationNouveau": {
-          "type": "boolean",
-          "default": true
-        },
-        "sentinel.diagnostics.delaiAnimation": {
-          "type": "number",
-          "default": 1000
+          "default": true,
+          "description": "Montrer la correction proposée au survol."
         },
         "sentinel.corrections.correctionsAutomatiques": {
           "type": "boolean",
-          "default": true
+          "default": true,
+          "description": "Proposer les corrections dans l'ampoule de l'éditeur."
         },
         "sentinel.corrections.confirmationCorrection": {
           "type": "boolean",
-          "default": true
-        },
-        "sentinel.corrections.appliquerTousCorrections": {
-          "type": "boolean",
-          "default": false
+          "default": true,
+          "description": "Demander confirmation avant d'appliquer une correction."
         },
         "sentinel.corrections.ignorerAvecCommentaire": {
           "type": "boolean",
-          "default": true
+          "default": true,
+          "description": "Proposer d'ignorer un problème par un commentaire dans le code."
         },
         "sentinel.corrections.formatCommentaire": {
           "type": "string",
-          "default": "// sentinel-ignore: {id} - {raison} ({date})"
-        },
-        "sentinel.corrections.backupAvantCorrection": {
-          "type": "boolean",
-          "default": true
+          "default": "// sentinel-ignore: {id} - {raison} ({date})",
+          "description": "Commentaire ajouté pour ignorer un problème. Gardez « sentinel-ignore », que l'analyse recherche."
         },
         "sentinel.corrections.assistanceEnv": {
           "type": "boolean",
           "default": true,
-          "description": "Proposer la creation/mise a jour du fichier .env apres une correction de secret vers process.env."
+          "description": "Créer ou compléter le fichier .env après la correction d'un secret."
         },
         "sentinel.corrections.ajouterEnvGitignore": {
           "type": "boolean",
           "default": true,
-          "description": "Ajouter .env dans .gitignore lors de l'assistance .env Sentinel."
+          "description": "Ajouter .env au fichier .gitignore lors de cette correction."
         }
       }
     }
@@ -458,5 +373,11 @@
     "lodash.debounce": "^4.0.8",
     "minimatch": "^10.2.1"
   },
-  "icon": "media/icon.png"
+  "icon": "media/icon.png",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Sentinel peut exécuter des règles et des outils désignés par les réglages du projet."
+    }
+  }
 }

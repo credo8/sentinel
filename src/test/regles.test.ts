@@ -379,6 +379,20 @@ suite('Regles Detection', () => {
         ));
     });
 
+    test('une regle retiree de sentinel.reglesActives ne tourne plus', async function () {
+        this.timeout(20000); // VS Code écrit le réglage sur disque
+        const reglages = vscode.workspace.getConfiguration('sentinel');
+        const toutes = reglages.get<string[]>('reglesActives', []);
+        try {
+            await reglages.update('reglesActives', toutes.filter((id) => id !== 'ssrf'), vscode.ConfigurationTarget.Global);
+            const actives = new GestionnaireRegles().obtenirReglesActives();
+            assert.deepStrictEqual(actives.sort(), toutes.filter((id) => id !== 'ssrf').sort());
+        } finally {
+            await reglages.update('reglesActives', undefined, vscode.ConfigurationTarget.Global);
+        }
+        assert.ok(new GestionnaireRegles().obtenirReglesActives().includes('ssrf'));
+    });
+
     test('ne detecte pas cle publishable Stripe (pk_live)', () => {
         const code = `
             const STRIPE_PUBLIC_KEY = 'pk_live_51AbCdEfGhIjKlMnOpQrStUvWxYz1234567890';

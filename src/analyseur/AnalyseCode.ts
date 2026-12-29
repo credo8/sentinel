@@ -96,8 +96,9 @@ export function appliquerRegles(
     contexte: ContexteAnalyse, regles: RegleSecurite[], parseur: ParseurAST, estAnnulee = (): boolean => false
 ): Vulnerabilite[] {
     const uniques = new Map<string, Vulnerabilite>();
+    const noeuds = parseur.extraireNoeudsAvecContexte(contexte.ast, ...TYPES_NOEUDS);
     for (const type of TYPES_NOEUDS) {
-        for (const noeudContexte of parseur.extraireNoeudsAvecContexte(contexte.ast, type)) {
+        for (const noeudContexte of noeuds.filter((n) => n.noeud.type === type)) {
             if (estAnnulee()) { throw new DOMException('Analyse annulée', 'AbortError'); }
             const { noeud, position: { debut } } = noeudContexte;
             for (const regle of regles) {

@@ -50,7 +50,6 @@ export class AnalyseurPrincipal {
     private cacheResultats: Map<string, ResultatsAnalyse> = new Map();
     private statistiques: StatistiquesAnalyse;
     private configuration: ConfigurationAnalyseur;
-    private enCoursAnalyse: boolean = false;
     private abortController: AbortController | null = null;
     private fileAnalyseQueue: Promise<void> = Promise.resolve();
 
@@ -89,11 +88,9 @@ export class AnalyseurPrincipal {
     ): Promise<ResultatsAnalyse> {
         const libererAnalyse = await this.verrouillerAnalyse();
 
-        this.enCoursAnalyse = true;
         this.abortController = new AbortController();
         
         const configuration = { ...this.configuration, ...options };
-        const debutAnalyse = Date.now();
         const nomFichier = uri.fsPath;
 
         try {
@@ -172,7 +169,6 @@ export class AnalyseurPrincipal {
             console.error(`Erreur analyse ${nomFichier}:`, erreur);
             throw new Error(`Echec analyse: ${erreur instanceof Error ? erreur.message : 'Erreur inconnue'}`);
         } finally {
-            this.enCoursAnalyse = false;
             this.abortController = null;
             libererAnalyse();
         }
@@ -242,7 +238,6 @@ export class AnalyseurPrincipal {
         if (this.abortController) {
             this.abortController.abort();
         }
-        this.enCoursAnalyse = false;
     }
 
     /**

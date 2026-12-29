@@ -8,25 +8,13 @@ import {
 import { appliquerModifications, decalageLignes, genererModifications, Modification, OptionCorrection } from './TransformationsAST';
 
 /**
- * Type d'action de code disponible
- */
-type TypeActionCode = 
-    | 'corriger_vulnerabilite' 
-    | 'ignorer_vulnerabilite' 
-    | 'apprendre_plus' 
-    | 'appliquer_tous_corrections'
-    | 'desactiver_regle';
-
-/**
  * Configuration des actions de code
  */
 interface ConfigurationActionsCode {
     correctionsAutomatiques: boolean;
     confirmationCorrection: boolean;
-    appliquerTousCorrections: boolean;
     ignorerAvecCommentaire: boolean;
     formatCommentaire: string;
-    backupAvantCorrection: boolean;
     assistanceEnv: boolean;
     ajouterEnvGitignore: boolean;
 }
@@ -74,20 +62,6 @@ export class FournisseurActionsCode implements vscode.CodeActionProvider {
         action: string;
         succes: boolean;
     }> = [];
-
-    // Expressions rgulires pour dtecter et transformer le code
-    private regexTransformations = {
-        // Injection SQL
-        sqlConcatToParam: /(\w+)\.(query|execute|run)\((['"`])(.*?)\3\s*\+\s*(\w+)\)/g,
-        sqlTemplateToParam: /(\w+)\.(query|execute|run)\(`(.*?\$\{.*?\}.*?)`\)/g,
-        
-        // XSS
-        innerHTMLToTextContent: /(\w+)\.innerHTML\s*=\s*(\w+)/g,
-        innerHTMLToSanitized: /(\w+)\.innerHTML\s*=\s*(\w+)/g,
-        
-        // Donnes sensibles
-        hardcodedToEnv: /const\s+(\w+)\s*=\s*['"](.*?)['"]/g
-    };
 
     constructor() {
         this.configuration = this.chargerConfiguration();
@@ -1147,10 +1121,8 @@ export class FournisseurActionsCode implements vscode.CodeActionProvider {
         return {
             correctionsAutomatiques: config.get('correctionsAutomatiques', true),
             confirmationCorrection: config.get('confirmationCorrection', true),
-            appliquerTousCorrections: config.get('appliquerTousCorrections', false),
             ignorerAvecCommentaire: config.get('ignorerAvecCommentaire', true),
             formatCommentaire: config.get('formatCommentaire', '// sentinel-ignore: {id} - {raison} ({date})'),
-            backupAvantCorrection: config.get('backupAvantCorrection', true),
             assistanceEnv: config.get('assistanceEnv', true),
             ajouterEnvGitignore: config.get('ajouterEnvGitignore', true)
         };

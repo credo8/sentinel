@@ -140,20 +140,6 @@ export interface ResultatsAnalyse {
 }
 
 /**
- * Interface pour la configuration d'une règle
- */
-export interface ConfigurationRegle {
-    id: string;
-    active: boolean;
-    parametres?: Record<string, any>;
-    exclusions?: {
-        fichiers?: string[];
-        motifs?: string[];
-        commentaires?: string[];
-    };
-}
-
-/**
  * Interface pour le contexte d'analyse
  */
 export interface ContexteAnalyse {
@@ -320,61 +306,6 @@ export function creerVulnerabilite(donnees: Partial<Vulnerabilite>): Vulnerabili
     vulnerabilite.hashDetection = genererHashVulnerabilite(vulnerabilite);
     
     return vulnerabilite;
-}
-
-/**
- * Interface pour l'export de rapport
- */
-export interface RapportExport {
-    metadata: {
-        generateur: string;
-        version: string;
-        dateGeneration: string;
-        auteurs: string[];
-        projet?: {
-            nom: string;
-            version?: string;
-            dossier: string;
-        };
-    };
-    resume: {
-        scoreSecurite: number;
-        totalVulnerabilites: number;
-        parSeverite: Record<Severite, number>;
-        parCategorie: Record<string, number>;
-        tauxCorrection: number;
-    };
-    vulnerabilites: Array<{
-        id: string;
-        regle: string;
-        categorie: string;
-        severite: Severite;
-        fichier: string;
-        ligne: number;
-        message: string;
-        codeVulnerable: string;
-        correctionRecommandee?: string;
-        ressources?: Array<{
-            titre: string;
-            url: string;
-        }>;
-        statut: 'active' | 'corrigee' | 'ignoree';
-    }>;
-    recommendations: {
-        prioritaires: string[];
-        ameliorations: string[];
-        ressources: Array<{
-            type: string;
-            titre: string;
-            url: string;
-            description: string;
-        }>;
-    };
-    historique?: Array<{
-        date: string;
-        action: string;
-        details: any;
-    }>;
 }
 
 /**
