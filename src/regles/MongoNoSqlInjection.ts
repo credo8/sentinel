@@ -9,7 +9,7 @@ import {
     RessourceApprentissage
 } from '../types/Vulnerabilite';
 import { NoeudAvecContexte } from '../analyseur/ParseurAST';
-import { moteurTaintInterFonctions } from '../analyseur/MoteurTaintInterFonctions';
+import { estEntreeUtilisateur } from '../analyseur/MoteurTaintInterFonctions';
 import { ContexteAnalyse } from '../types/Vulnerabilite';
 
 /**
@@ -123,31 +123,6 @@ export class RegleMongoNoSqlInjection implements RegleSecurite {
     /** Index rapide par nom de méthode */
     private readonly indexSinks = new Map(this.sinksMongoDB.map(s => [s.nom, s]));
 
-    // ---------------------------------------------------------------------------
-    // Sources d'entrée utilisateur
-    // ---------------------------------------------------------------------------
-
-    private sourcesEntree = [
-        // Express / Koa / Fastify
-        'req.body', 'req.query', 'req.params', 'req.headers', 'req.cookies',
-        'request.body', 'request.query', 'request.params',
-        'ctx.body', 'ctx.query', 'ctx.request.body',
-        // GraphQL
-        'args', 'context.args', 'info.variableValues',
-        // gRPC
-        'call.request', 'request.message',
-        // Variables génériques
-        'userInput', 'userData', 'formData', 'payload',
-        'filter', 'query', 'criteria', 'conditions',
-    ];
-
-    private patternsVariablesSuspectes: RegExp[] = [
-        /^body$/i, /^payload$/i, /^input$/i, /^filter$/i,
-        /^query$/i, /^criteria$/i, /^conditions$/i, /^data$/i,
-        /userData/i, /userInput/i, /^params$/i, /^args$/i,
-        /^req$/i, /^request$/i
-    ];
-
     // ===========================================================================
     // Méthode principale d'analyse
     // ===========================================================================
@@ -184,11 +159,7 @@ export class RegleMongoNoSqlInjection implements RegleSecurite {
         const sink = this.indexSinks.get(nomCourt);
         if (!sink) { return vulnerabilites; }
 
-        // createHash(…).update(x) : update() de node:crypto, pas d'une collection
-        const objet = t.isMemberExpression(appel.callee) ? appel.callee.object : null;
-        if (t.isCallExpression(objet) && /^create(Hash|Hmac|Sign|Verify|(De)?[Cc]ipher(iv)?)$/.test(this.obtenirNomMethodeCourt(objet.callee))) {
-            return vulnerabilites;
-        }
+        if (!this.viseMongo(appel, contexteAnalyse)) { return vulnerabilites; }
 
         const nbArgs = appel.arguments.length;
         if (nbArgs === 0) { return vulnerabilites; }
@@ -198,10 +169,12 @@ export class RegleMongoNoSqlInjection implements RegleSecurite {
         //         Model.find(req.body) — l'objet entier est l'entrée utilisateur
         // -----------------------------------------------------------------------
         const argFiltre = appel.arguments[sink.positionFiltre] as t.Node | undefined;
-        if (argFiltre && this.argEstSourceUtilisateur(argFiltre, contexteNoeud, contexteAnalyse)) {
+        if (argFiltre && estEntreeUtilisateur(argFiltre, contexteNoeud, { structure: true })) {
             vulnerabilites.push(
                 this.construireVulnerabilite(appel, sink, contexteNoeud, contexteAnalyse,
-                    `${sink.description} — l'objet filtre entier est contrôlé par l'utilisateur`)
+                    t.isObjectExpression(argFiltre)
+                        ? `${sink.description} — un champ du filtre accepte un objet : {"$ne": null} contourne la condition`
+                        : `${sink.description} — l'objet filtre entier est contrôlé par l'utilisateur`)
             );
             return vulnerabilites;
         }
@@ -237,7 +210,7 @@ export class RegleMongoNoSqlInjection implements RegleSecurite {
             const pipeline = appel.arguments[0] as t.Node;
 
             // aggregate(req.body) — pipeline entier contrôlé
-            if (this.argEstSourceUtilisateur(pipeline, contexteNoeud, contexteAnalyse)) {
+            if (estEntreeUtilisateur(pipeline, contexteNoeud, { structure: true })) {
                 vulnerabilites.push(
                     this.construireVulnerabilite(appel, sink, contexteNoeud, contexteAnalyse,
                         'aggregate() reçoit un pipeline entièrement contrôlé par l\'utilisateur')
@@ -252,9 +225,8 @@ export class RegleMongoNoSqlInjection implements RegleSecurite {
                         for (const prop of element.properties) {
                             if (
                                 t.isObjectProperty(prop) &&
-                                t.isStringLiteral(prop.key) &&
-                                prop.key.value === '$match' &&
-                                this.argEstSourceUtilisateur(prop.value as t.Node, contexteNoeud, contexteAnalyse)
+                                (t.isStringLiteral(prop.key) ? prop.key.value : t.isIdentifier(prop.key) ? prop.key.name : '') === '$match' &&
+                                estEntreeUtilisateur(prop.value, contexteNoeud, { structure: true })
                             ) {
                                 vulnerabilites.push(
                                     this.construireVulnerabilite(appel, sink, contexteNoeud, contexteAnalyse,
@@ -268,6 +240,18 @@ export class RegleMongoNoSqlInjection implements RegleSecurite {
         }
 
         return vulnerabilites;
+    }
+
+    /** find, update, count… existent partout : ne retenir que les modèles et collections MongoDB */
+    private viseMongo(appel: t.CallExpression, contexteAnalyse: ContexteAnalyse): boolean {
+        if (!t.isMemberExpression(appel.callee)) { return false; }
+        const objet = appel.callee.object;
+        if (t.isCallExpression(objet)) { return this.obtenirNomMethodeCourt(objet.callee) === 'collection'; }
+        const nom = this.obtenirNomCompletAppel(objet);
+        if (/prisma|service|repo(sitory)?$|controller|cache|client$/i.test(nom)) { return false; }
+        // Noms propres à MongoDB
+        if (/^(find|find(One|ById)\w*|(update|delete|replace)(One|Many)|countDocuments|aggregate)$/.test(this.obtenirNomMethodeCourt(appel.callee))) { return true; }
+        return /(model|collection)$/i.test(nom) || /(^|\.)[A-Z]\w*$/.test(nom) || /mongo|typegoose/i.test(contexteAnalyse.contenu);
     }
 
     // ===========================================================================
@@ -290,8 +274,7 @@ export class RegleMongoNoSqlInjection implements RegleSecurite {
             if (cle === '$where') {
                 const valeur = prop.value as t.Node;
                 if (
-                    this.argEstSourceUtilisateur(valeur, contexteNoeud, contexteAnalyse) ||
-                    this.estTemplateLiteralAvecEntree(valeur, contexteNoeud, contexteAnalyse)
+                    estEntreeUtilisateur(valeur, contexteNoeud)
                 ) {
                     const sinkWhere: SinkMongoDB = {
                         nom: '$where',
@@ -325,7 +308,7 @@ export class RegleMongoNoSqlInjection implements RegleSecurite {
             // { $regex: userInput } — injection de regex MongoDB
             if (cle === '$regex') {
                 const valeur = prop.value as t.Node;
-                if (this.argEstSourceUtilisateur(valeur, contexteNoeud, contexteAnalyse)) {
+                if (estEntreeUtilisateur(valeur, contexteNoeud)) {
                     const sinkRegex: SinkMongoDB = {
                         nom: '$regex',
                         type: 'regex_injection',
@@ -359,100 +342,12 @@ export class RegleMongoNoSqlInjection implements RegleSecurite {
                 ? prop.key.value
                 : t.isIdentifier(prop.key) ? prop.key.name : '';
             if (cle === '$set' || cle === '$push' || cle === '$addToSet' || cle === '$pull') {
-                if (this.argEstSourceUtilisateur(prop.value as t.Node, contexteNoeud, contexteAnalyse)) {
+                if (estEntreeUtilisateur(prop.value, contexteNoeud, { structure: true })) {
                     return true;
                 }
             }
         }
         return false;
-    }
-
-    // ===========================================================================
-    // Détection des sources d'entrée utilisateur (taint tracking)
-    // ===========================================================================
-
-    private argEstSourceUtilisateur(
-        noeud: t.Node,
-        contexteNoeud: NoeudAvecContexte,
-        contexteAnalyse: ContexteAnalyse
-    ): boolean {
-        // Appel à une fonction du projet qui renvoie une entrée utilisateur : getId(req)
-        if (moteurTaintInterFonctions.appelRetourneEntree(noeud, contexteNoeud)) {
-            return true;
-        }
-
-        // Accès membre : req.body, req.query.username, req.params.id
-        if (t.isMemberExpression(noeud)) {
-            const nom = this.obtenirNomCompletMembre(noeud);
-            if (this.estSourceConnue(nom)) { return true; }
-        }
-
-        // Identifiant — vérifier le nom et résoudre dans la portée
-        if (t.isIdentifier(noeud)) {
-            if (this.estSourceConnue(noeud.name)) { return true; }
-            if (this.nomVariableEstSuspect(noeud.name)) { return true; }
-            const decl = contexteNoeud.portee.get(noeud.name);
-            if (decl) { return this.declarationEstSource(decl, contexteNoeud, contexteAnalyse); }
-        }
-
-        // Template literal avec expressions utilisateur
-        if (t.isTemplateLiteral(noeud)) {
-            return noeud.expressions.some(e =>
-                this.argEstSourceUtilisateur(e as t.Node, contexteNoeud, contexteAnalyse)
-            );
-        }
-
-        // Spread dans un objet : { ...req.body }
-        if (t.isSpreadElement(noeud)) {
-            return this.argEstSourceUtilisateur(noeud.argument, contexteNoeud, contexteAnalyse);
-        }
-
-        // JSON.parse(req.body) — le résultat est de l'entrée utilisateur parsée
-        if (t.isCallExpression(noeud)) {
-            const nom = this.obtenirNomCompletAppel(noeud.callee);
-            if (nom === 'JSON.parse' && noeud.arguments.length > 0) {
-                return this.argEstSourceUtilisateur(noeud.arguments[0] as t.Node, contexteNoeud, contexteAnalyse);
-            }
-        }
-
-        return false;
-    }
-
-    private declarationEstSource(
-        decl: t.Node,
-        contexteNoeud: NoeudAvecContexte,
-        contexteAnalyse: ContexteAnalyse
-    ): boolean {
-        if (t.isVariableDeclarator(decl) && decl.init) {
-            return this.argEstSourceUtilisateur(decl.init, contexteNoeud, contexteAnalyse);
-        }
-        return false;
-    }
-
-    private estSourceConnue(nom: string): boolean {
-        const nomNorm = nom.toLowerCase();
-        for (const source of this.sourcesEntree) {
-            const sourceNorm = source.toLowerCase();
-            if (nomNorm === sourceNorm || nomNorm.startsWith(sourceNorm + '.')) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private nomVariableEstSuspect(nom: string): boolean {
-        return this.patternsVariablesSuspectes.some(p => p.test(nom));
-    }
-
-    private estTemplateLiteralAvecEntree(
-        noeud: t.Node,
-        contexteNoeud: NoeudAvecContexte,
-        contexteAnalyse: ContexteAnalyse
-    ): boolean {
-        if (!t.isTemplateLiteral(noeud)) { return false; }
-        return noeud.expressions.some(e =>
-            this.argEstSourceUtilisateur(e as t.Node, contexteNoeud, contexteAnalyse)
-        );
     }
 
     // ===========================================================================

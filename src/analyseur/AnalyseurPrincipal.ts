@@ -1,22 +1,17 @@
 // src/analyseur/AnalyseurPrincipal.ts
 
 import * as vscode from 'vscode';
-import { ParseurAST, NoeudAvecContexte } from './ParseurAST';
+import { ParseurAST } from './ParseurAST';
 import { GestionnaireRegles } from './GestionnaireRegles';
 import { 
     Vulnerabilite, 
     ResultatsAnalyse, 
     ContexteAnalyse,
     Severite,
-    comparerSeverite,
-    genererHashVulnerabilite 
+    comparerSeverite
 } from '../types/Vulnerabilite';
-import {
-    calculerMultiplicateurRisqueEntreprise,
-    construireProfilTechniqueEntreprise,
-    detecterBibliothequesGeneriques,
-    extraireModulesImportesDepuisAst
-} from './ProfilTechniqueEntreprise';
+import { calculerMultiplicateurRisqueEntreprise } from './ProfilTechniqueEntreprise';
+import { appliquerRegles, creerContexte } from './AnalyseCode';
 
 /**
  * Configuration de l'analyseur
@@ -131,32 +126,18 @@ export class AnalyseurPrincipal {
             const finParsing = Date.now();
             this.statistiques.tempsParsing += (finParsing - debutParsing);
 
-            const modulesImportes = extraireModulesImportesDepuisAst(ast, code);
-            const framework = this.detecterFramework(modulesImportes, code);
-            const bibliotheques = this.detecterBibliotheques(modulesImportes, code);
-            const profilTechnique = construireProfilTechniqueEntreprise(modulesImportes, nomFichier, code);
-
-            // Préparer le contexte d'analyse
-            const contexte: ContexteAnalyse = {
-                fichier: nomFichier,
-                contenu: code,
-                ast: ast,
-                configuration: {
-                    reglesActives: this.gestionnaireRegles.obtenirReglesActives(),
-                    severiteMinimale: this.obtenirSeveriteMinimaleConfig(),
-                    ignorerFichiers: this.obtenirPatternsIgnorer()
-                },
-                metadata: {
-                    langage: this.detecterLangage(nomFichier),
-                    framework,
-                    bibliotheques,
-                    profilTechnique
-                }
-            };
+            const contexte = creerContexte(code, nomFichier, ast, {
+                reglesActives: this.gestionnaireRegles.obtenirReglesActives(),
+                severiteMinimale: this.obtenirSeveriteMinimaleConfig(),
+                ignorerFichiers: this.obtenirPatternsIgnorer()
+            });
 
             // Analyser avec les règles
             const debutAnalyseRegles = Date.now();
-            const vulnerabilites = await this.appliquerRegles(contexte);
+            const vulnerabilites = appliquerRegles(
+                contexte, this.gestionnaireRegles.obtenirReglesActivesObjets(), this.parseur,
+                () => this.abortController?.signal.aborted ?? false
+            );
             const finAnalyseRegles = Date.now();
             this.statistiques.tempsAnalyseRegles += (finAnalyseRegles - debutAnalyseRegles);
 
@@ -304,103 +285,6 @@ export class AnalyseurPrincipal {
         return null;
     }
 
-    /**
-     * Applique toutes les règles au contexte d'analyse
-     */
-    private async appliquerRegles(contexte: ContexteAnalyse): Promise<Vulnerabilite[]> {
-        const vulnerabilites: Vulnerabilite[] = [];
-        const regles = this.gestionnaireRegles.obtenirReglesActivesObjets();
-        
-        // Types de nœuds à analyser
-        const typesNoeuds = [
-            'CallExpression',      // Appels de fonction
-            'AssignmentExpression', // Affectations
-            'VariableDeclaration',  // Déclarations
-            'VariableDeclarator',   // Variables individuelles (utile pour secrets hardcodes)
-            'ObjectProperty',       // Proprietes de config (secrets, payloads, options)
-            'BinaryExpression',     // Opérations binaires
-            'TemplateLiteral',      // Templates strings
-            'StringLiteral',        // URLs javascript:, attributs inline, signatures litterales
-            'MemberExpression',     // Accès membres
-            'NewExpression',        // Instanciations
-            'FunctionDeclaration',  // Déclarations fonctions
-            'ClassMethod',          // Methodes de classes (NestJS controllers)
-            'ClassDeclaration',     // Déclarations classes
-            'JSXAttribute',         // Props React/JSX dangereuses
-            'ImportDeclaration',    // Imports
-            'ExportDeclaration',    // Exports
-            'IfStatement',          // Conditions
-            'ForStatement',         // Boucles
-            'WhileStatement',       // Boucles while
-            'TryStatement'          // Try-catch
-        ];
-
-        // Extraire tous les nœuds d'intérêt
-        const noeudsAvecContexte: NoeudAvecContexte[] = [];
-        
-        for (const typeNoeud of typesNoeuds) {
-            const noeuds = this.parseur.extraireNoeudsAvecContexte(contexte.ast, typeNoeud);
-            noeudsAvecContexte.push(...noeuds);
-            
-            // Vérifier l'annulation
-            if (this.abortController?.signal.aborted) {
-                throw new DOMException('Analyse annulée', 'AbortError');
-            }
-        }
-
-        // Appliquer chaque règle à chaque nœud
-        for (const noeudContexte of noeudsAvecContexte) {
-            for (const regle of regles) {
-                if (this.abortController?.signal.aborted) {
-                    throw new DOMException('Analyse annulée', 'AbortError');
-                }
-
-                try {
-                    const vulnsTrouvees = regle.analyser(
-                        noeudContexte.noeud, 
-                        noeudContexte, 
-                        contexte
-                    );
-
-                    if (vulnsTrouvees && vulnsTrouvees.length > 0) {
-                        // Enrichir les vulnérabilités avec le contexte
-                        const vulnsEnrichies = vulnsTrouvees.map(vuln => ({
-                            ...vuln,
-                            fichier: contexte.fichier,
-                            ligne: noeudContexte.position.debut.ligne,
-                            colonne: noeudContexte.position.debut.colonne,
-                            contexteCode: this.parseur.extraireContexteNoeud(
-                                contexte.contenu, 
-                                noeudContexte.noeud
-                            ),
-                            codeVulnerable: this.parseur.extraireCodePourNoeud(
-                                contexte.contenu, 
-                                noeudContexte.noeud
-                            ),
-                            hashDetection: genererHashVulnerabilite({
-                                ...vuln,
-                                fichier: contexte.fichier,
-                                ligne: noeudContexte.position.debut.ligne,
-                                colonne: noeudContexte.position.debut.colonne,
-                                codeVulnerable: this.parseur.extraireCodePourNoeud(
-                                    contexte.contenu, 
-                                    noeudContexte.noeud
-                                )
-                            })
-                        }));
-
-                        vulnerabilites.push(...vulnsEnrichies);
-                    }
-                } catch (erreurRegle) {
-                    console.error(`Erreur règle ${regle.id}:`, erreurRegle);
-                    continue;
-                }
-            }
-        }
-
-        // Éliminer les doublons
-        return this.eliminerDoublons(vulnerabilites);
-    }
     /**
      * Serialise les analyses pour eviter les conflits entre declenchements rapproches
      */
@@ -568,21 +452,6 @@ export class AnalyseurPrincipal {
     }
 
     /**
-     * Élimine les vulnérabilités en double
-     */
-    private eliminerDoublons(vulnerabilites: Vulnerabilite[]): Vulnerabilite[] {
-        const uniques = new Map<string, Vulnerabilite>();
-        
-        for (const vuln of vulnerabilites) {
-            if (!uniques.has(vuln.hashDetection)) {
-                uniques.set(vuln.hashDetection, vuln);
-            }
-        }
-        
-        return Array.from(uniques.values());
-    }
-
-    /**
      * Valide que le code respecte les limites d'analyse
      */
     private validerLimites(code: string, configuration: ConfigurationAnalyseur): boolean {
@@ -699,81 +568,5 @@ export class AnalyseurPrincipal {
     private obtenirPatternsIgnorer(): string[] {
         const config = vscode.workspace.getConfiguration('sentinel');
         return config.get<string[]>('ignorerFichiers', []);
-    }
-
-    /**
-     * Détecte le langage du fichier
-     */
-    private detecterLangage(nomFichier: string): string {
-        if (nomFichier.endsWith('.ts') || nomFichier.endsWith('.tsx')) {
-            return 'typescript';
-        }
-        return 'javascript';
-    }
-
-    /**
-     * Détecte le framework utilisé
-     */
-    private detecterFramework(modulesImportes: string[], code: string): string | undefined {
-        const modules = new Set(modulesImportes.map((moduleName) => moduleName.toLowerCase()));
-        const contientModule = (...noms: string[]): boolean => {
-            return noms.some((nom) => {
-                for (const moduleName of modules) {
-                    if (moduleName === nom || moduleName.startsWith(`${nom}/`)) {
-                        return true;
-                    }
-                }
-                return false;
-            });
-        };
-
-        if (contientModule('next')) {
-            return 'nextjs';
-        }
-        if (contientModule('react')) {
-            return 'react';
-        }
-        if (contientModule('vue')) {
-            return 'vue';
-        }
-        if (contientModule('@angular/core', '@angular/common', 'angular')) {
-            return 'angular';
-        }
-        if (contientModule('express')) {
-            return 'express';
-        }
-        if (contientModule('fastify')) {
-            return 'fastify';
-        }
-        if (contientModule('@nestjs/core', '@nestjs/common')) {
-            return 'nestjs';
-        }
-
-        // Fallback texte (moins fiable) pour les cas partiels.
-        const codeMinuscule = code.toLowerCase();
-        if (codeMinuscule.includes('from "next') || codeMinuscule.includes("from 'next")) {
-            return 'nextjs';
-        }
-        if (codeMinuscule.includes('from "react') || codeMinuscule.includes("from 'react")) {
-            return 'react';
-        }
-        if (codeMinuscule.includes('from "vue') || codeMinuscule.includes("from 'vue")) {
-            return 'vue';
-        }
-        if (codeMinuscule.includes('@angular/core')) {
-            return 'angular';
-        }
-        if (codeMinuscule.includes("require('express'") || codeMinuscule.includes('require("express"')) {
-            return 'express';
-        }
-        
-        return undefined;
-    }
-
-    /**
-     * Détecte les bibliothèques utilisées
-     */
-    private detecterBibliotheques(modulesImportes: string[], code: string): string[] {
-        return detecterBibliothequesGeneriques(modulesImportes, code);
     }
 }

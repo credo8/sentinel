@@ -10,7 +10,7 @@ import {
     Vulnerabilite
 } from '../types/Vulnerabilite';
 import { NoeudAvecContexte } from '../analyseur/ParseurAST';
-import { moteurTaintInterFonctions } from '../analyseur/MoteurTaintInterFonctions';
+import { estEntreeUtilisateur, hoteEstFixe } from '../analyseur/MoteurTaintInterFonctions';
 
 // ---------------------------------------------------------------------------
 // Types internes
@@ -30,15 +30,6 @@ type TypeOpenRedirect =
     | 'nextauth_callback_url'
     | 'url_protocol_relative'
     | 'new_url_override';
-
-interface PatternRedirectDangereux {
-    methode: string;
-    objet?: string;
-    type: TypeOpenRedirect;
-    severite: Severite;
-    cvss: number;
-    description: string;
-}
 
 // ---------------------------------------------------------------------------
 // Règle principale
@@ -99,103 +90,6 @@ export class RegleNextOpenRedirect implements RegleSecurite {
     ];
 
     // -----------------------------------------------------------------------
-    // Tables de référence internes
-    // -----------------------------------------------------------------------
-
-    /**
-     * Patterns de méthodes de redirection potentiellement dangereuses
-     */
-    private readonly patternsRedirectDangereux: PatternRedirectDangereux[] = [
-        {
-            methode: 'redirect',
-            objet: 'res',
-            type: 'api_route_res_redirect',
-            severite: 'HAUTE',
-            cvss: 7.4,
-            description: 'res.redirect() avec URL contrôlée par l\'utilisateur dans une API Route'
-        },
-        {
-            methode: 'redirect',
-            objet: 'NextResponse',
-            type: 'middleware_nextresponse_redirect',
-            severite: 'HAUTE',
-            cvss: 7.8,
-            description: 'NextResponse.redirect() avec URL contrôlée par l\'utilisateur dans le middleware'
-        },
-        {
-            methode: 'push',
-            objet: 'router',
-            type: 'client_router_push',
-            severite: 'MOYENNE',
-            cvss: 6.1,
-            description: 'router.push() avec URL contrôlée par l\'utilisateur côté client'
-        },
-        {
-            methode: 'replace',
-            objet: 'router',
-            type: 'client_router_push',
-            severite: 'MOYENNE',
-            cvss: 6.1,
-            description: 'router.replace() avec URL contrôlée par l\'utilisateur côté client'
-        }
-    ];
-
-    /** Noms courants des paramètres de redirection dans les URLs */
-    private readonly nomsParamRedirection = [
-        'returnUrl', 'return_url', 'returnTo', 'return_to',
-        'redirect', 'redirectTo', 'redirect_to', 'redirectUrl', 'redirect_url',
-        'next', 'nextUrl', 'next_url',
-        'url', 'goto', 'target', 'destination', 'dest',
-        'callback', 'callbackUrl', 'callback_url',
-        'forward', 'forwardTo', 'origin',
-        'continueUrl', 'continue', 'from', 'back', 'backUrl'
-    ];
-
-    /** Sources d'entrée utilisateur contenant potentiellement une URL de redirection */
-    private readonly sourcesEntreeURL = [
-        // Paramètres de requête (les plus courants)
-        'req.query', 'request.query',
-        'req.query.returnUrl', 'req.query.redirect', 'req.query.next',
-        'req.query.url', 'req.query.callback', 'req.query.callbackUrl',
-        'req.query.returnTo', 'req.query.redirectTo', 'req.query.goto',
-        'req.query.target', 'req.query.destination', 'req.query.forward',
-        // Corps de la requête
-        'req.body', 'request.body',
-        'req.body.redirectTo', 'req.body.returnUrl', 'req.body.callback',
-        // En-têtes
-        'req.headers.referer', 'req.headers.referrer',
-        'request.headers.referer',
-        // Next.js Middleware
-        'req.nextUrl.searchParams', 'request.nextUrl.searchParams',
-        'searchParams.get', 'nextUrl.searchParams',
-        // Côté client
-        'searchParams', 'window.location.search',
-        'location.search', 'location.hash',
-        'router.query', 'useRouter',
-        // Next.js API routes
-        'query.returnUrl', 'query.redirect', 'query.next', 'query.url'
-    ];
-
-    /** Noms de variables indiquant une URL potentiellement dangereuse */
-    private readonly patternsNomURLDangereuse = [
-        /returnUrl/i, /return_url/i, /returnTo/i,
-        /redirectUrl/i, /redirect_url/i, /redirectTo/i, /redirect/i,
-        /callbackUrl/i, /callback_url/i, /callback/i,
-        /nextUrl/i, /next_url/i, /^next$/i,
-        /^url$/i, /^goto$/i, /^target$/i,
-        /destination/i, /forwardTo/i, /continueUrl/i,
-        /backUrl/i, /^back$/i, /^from$/i,
-        /referer$/i, /referrer$/i
-    ];
-
-    /** Noms de variables indiquant une URL validée (réduction des faux positifs) */
-    private readonly patternsURLSecurisee = [
-        /^safeUrl$/i, /^validatedUrl$/i, /^relativeUrl$/i,
-        /^sanitizedUrl$/i, /^checkedUrl$/i, /^allowedUrl$/i,
-        /^internalUrl$/i, /^localUrl$/i
-    ];
-
-    // -----------------------------------------------------------------------
     // Point d'entrée principal
     // -----------------------------------------------------------------------
 
@@ -217,23 +111,12 @@ export class RegleNextOpenRedirect implements RegleSecurite {
                 vulnerabilites.push(vulnMiddleware);
             }
 
-            // 3. Détecter new URL(userInput) avec potentiel override de protocole
-            const vulnNewURL = this.analyserNewURLDangereuse(noeud, contexteNoeud, contexteAnalyse);
-            if (vulnNewURL) {
-                vulnerabilites.push(vulnNewURL);
-            }
-
             // 4. Détecter router.push(userInput) côté client
             const vulnRouter = this.analyserRouterPush(noeud, contexteNoeud, contexteAnalyse);
             if (vulnRouter) {
                 vulnerabilites.push(vulnRouter);
             }
 
-            // 5. Détecter searchParams.get('next') passé à redirect
-            const vulnSearchParams = this.analyserSearchParams(noeud, contexteNoeud, contexteAnalyse);
-            if (vulnSearchParams) {
-                vulnerabilites.push(vulnSearchParams);
-            }
         }
 
         // 6. Détecter return { redirect: { destination: query.returnUrl } } dans getServerSideProps
@@ -276,7 +159,7 @@ export class RegleNextOpenRedirect implements RegleSecurite {
         // redirect(url) / permanentRedirect(url) importés de next/navigation
         if (t.isIdentifier(appel.callee) && /^(redirect|permanentRedirect)$/.test(nomMethode)) {
             const importeDeNext = /from\s+['"]next\/navigation['"]/.test(contexteAnalyse.contenu);
-            if (importeDeNext && appel.arguments[0] && this.argumentEstURLDangereuse(appel.arguments[0], contexteNoeud, contexteAnalyse)) {
+            if (importeDeNext && appel.arguments[0] && this.estURLUtilisateur(appel.arguments[0], contexteNoeud)) {
                 vulnerabilites.push(this.creerVulnerabiliteInterne(
                     appel, 'api_route_res_redirect', contexteNoeud, contexteAnalyse,
                     `${nomMethode}(urlUtilisateur) — l'URL de destination est contrôlée par l'utilisateur sans validation. ` +
@@ -307,7 +190,7 @@ export class RegleNextOpenRedirect implements RegleSecurite {
                 return vulnerabilites;
             }
 
-            if (this.argumentEstURLDangereuse(argURL, contexteNoeud, contexteAnalyse)) {
+            if (this.estURLUtilisateur(argURL, contexteNoeud)) {
                 const avecCode = appel.arguments.length > 1;
                 vulnerabilites.push(
                     this.creerVulnerabiliteInterne(
@@ -351,7 +234,7 @@ export class RegleNextOpenRedirect implements RegleSecurite {
         if (t.isNewExpression(argURL) && t.isIdentifier(argURL.callee) && argURL.callee.name === 'URL') {
             if (argURL.arguments.length >= 1) {
                 const premierArgURL = argURL.arguments[0];
-                if (this.argumentEstURLDangereuse(premierArgURL, contexteNoeud, contexteAnalyse)) {
+                if (this.estURLUtilisateur(premierArgURL, contexteNoeud)) {
                     return this.creerVulnerabiliteInterne(
                         appel, 'new_url_override', contexteNoeud, contexteAnalyse,
                         'NextResponse.redirect(new URL(userInput, req.url)) — si userInput commence par ' +
@@ -374,7 +257,7 @@ export class RegleNextOpenRedirect implements RegleSecurite {
             );
         }
 
-        if (this.argumentEstURLDangereuse(argURL, contexteNoeud, contexteAnalyse)) {
+        if (this.estURLUtilisateur(argURL, contexteNoeud)) {
             return this.creerVulnerabiliteInterne(
                 appel, 'middleware_nextresponse_redirect', contexteNoeud, contexteAnalyse,
                 'NextResponse.redirect() avec URL contrôlée par l\'utilisateur dans le middleware — ' +
@@ -384,20 +267,6 @@ export class RegleNextOpenRedirect implements RegleSecurite {
             );
         }
 
-        return null;
-    }
-
-    /**
-     * Détecte new URL(userInput, baseUrl) qui peut être exploité si userInput
-     * est une URL absolue (override de la base).
-     */
-    private analyserNewURLDangereuse(
-        appel: t.CallExpression,
-        contexteNoeud: NoeudAvecContexte,
-        contexteAnalyse: ContexteAnalyse
-    ): Vulnerabilite | null {
-        // Chercher new URL(...) — c'est une NewExpression, pas CallExpression
-        // On l'intercepte via les arguments d'autres appels
         return null;
     }
 
@@ -425,7 +294,7 @@ export class RegleNextOpenRedirect implements RegleSecurite {
 
         const argURL = appel.arguments[0];
 
-        if (this.argumentEstURLDangereuse(argURL, contexteNoeud, contexteAnalyse)) {
+        if (this.estURLUtilisateur(argURL, contexteNoeud)) {
             return this.creerVulnerabiliteInterne(
                 appel, 'client_router_push', contexteNoeud, contexteAnalyse,
                 `router.${nomMethode}(urlUtilisateur) — l\'URL de navigation est contrôlée par ` +
@@ -434,51 +303,6 @@ export class RegleNextOpenRedirect implements RegleSecurite {
                 'post-authentification',
                 'MOYENNE', 6.1
             );
-        }
-
-        return null;
-    }
-
-    /**
-     * Détecte searchParams.get('next') ou req.nextUrl.searchParams.get('next')
-     * utilisé directement comme URL de redirection sans validation.
-     */
-    private analyserSearchParams(
-        appel: t.CallExpression,
-        contexteNoeud: NoeudAvecContexte,
-        contexteAnalyse: ContexteAnalyse
-    ): Vulnerabilite | null {
-        const nomMethode = this.obtenirNomMethode(appel.callee);
-
-        if (nomMethode !== 'get') {
-            return null;
-        }
-
-        // Vérifier que c'est un searchParams.get(paramName)
-        if (!t.isMemberExpression(appel.callee)) {
-            return null;
-        }
-
-        const nomCompletCallee = this.obtenirNomComplet(appel.callee);
-        if (!nomCompletCallee.toLowerCase().includes('searchparams')) {
-            return null;
-        }
-
-        // Vérifier que le nom du paramètre est un nom de redirection connu
-        if (appel.arguments.length > 0 && t.isStringLiteral(appel.arguments[0])) {
-            const nomParam = appel.arguments[0].value;
-            if (this.nomsParamRedirection.includes(nomParam)) {
-                // Vérifier que ce résultat est utilisé dans un contexte de redirection
-                if (this.estUtiliseDansContexteRedirection(contexteNoeud)) {
-                    return this.creerVulnerabiliteInterne(
-                        appel, 'middleware_nextresponse_redirect', contexteNoeud, contexteAnalyse,
-                        `searchParams.get('${nomParam}') utilisé comme URL de redirection — ` +
-                        'ce paramètre est entièrement contrôlable par l\'utilisateur. ' +
-                        'Valider que l\'URL est relative avant de rediriger.',
-                        'HAUTE', 7.4
-                    );
-                }
-            }
         }
 
         return null;
@@ -526,7 +350,7 @@ export class RegleNextOpenRedirect implements RegleSecurite {
                     continue;
                 }
 
-                if (this.argumentEstURLDangereuse(sousProp.value, contexteNoeud, contexteAnalyse)) {
+                if (this.estURLUtilisateur(sousProp.value, contexteNoeud)) {
                     return this.creerVulnerabiliteInterne(
                         retour, 'get_server_side_props_redirect', contexteNoeud, contexteAnalyse,
                         'return { redirect: { destination: urlUtilisateur } } dans getServerSideProps — ' +
@@ -561,7 +385,7 @@ export class RegleNextOpenRedirect implements RegleSecurite {
             return null;
         }
 
-        if (this.argumentEstURLDangereuse(assignation.right, contexteNoeud, contexteAnalyse)) {
+        if (this.estURLUtilisateur(assignation.right, contexteNoeud)) {
             return this.creerVulnerabiliteInterne(
                 assignation, 'client_window_location', contexteNoeud, contexteAnalyse,
                 `${nomGauche} = urlUtilisateur — redirection côté client vers une URL ` +
@@ -578,119 +402,9 @@ export class RegleNextOpenRedirect implements RegleSecurite {
     // Helpers d'analyse
     // -----------------------------------------------------------------------
 
-    /**
-     * Détermine si un argument est une URL potentiellement contrôlée par l'utilisateur
-     */
-    private argumentEstURLDangereuse(
-        noeud: t.Node,
-        contexteNoeud: NoeudAvecContexte,
-        contexteAnalyse: ContexteAnalyse
-    ): boolean {
-        // Appel à une fonction du projet qui renvoie une entrée utilisateur : getId(req)
-        if (moteurTaintInterFonctions.appelRetourneEntree(noeud, contexteNoeud)) {
-            return true;
-        }
-
-        if (t.isIdentifier(noeud)) {
-            return this.estVariableURLDangereuse(noeud.name, contexteNoeud, contexteAnalyse);
-        }
-
-        if (t.isMemberExpression(noeud)) {
-            const nomComplet = this.obtenirNomComplet(noeud);
-            return this.estVariableURLDangereuse(nomComplet, contexteNoeud, contexteAnalyse);
-        }
-
-        if (t.isCallExpression(noeud)) {
-            const nomMethode = this.obtenirNomMethode(noeud.callee);
-            const nomComplet = this.obtenirNomComplet(noeud.callee);
-
-            // searchParams.get('next'), req.query.next, etc.
-            if (nomMethode === 'get' && nomComplet.toLowerCase().includes('searchparams')) {
-                if (noeud.arguments.length > 0 && t.isStringLiteral(noeud.arguments[0])) {
-                    return this.nomsParamRedirection.includes(noeud.arguments[0].value);
-                }
-                return true;
-            }
-
-            // req.query['returnUrl'] via bracket notation
-            if (nomMethode === 'get' && nomComplet.toLowerCase().includes('query')) {
-                return true;
-            }
-
-            // Appels chaînés sur des sources dangereuses
-            if (this.estVariableURLDangereuse(nomComplet, contexteNoeud, contexteAnalyse)) {
-                return true;
-            }
-
-            // Vérifier les arguments récursivement
-            return noeud.arguments.some(arg => this.argumentEstURLDangereuse(arg, contexteNoeud, contexteAnalyse));
-        }
-
-        if (t.isTemplateLiteral(noeud)) {
-            // Template literal dont une expression est une URL dangereuse
-            return noeud.expressions.some(expr =>
-                this.argumentEstURLDangereuse(expr, contexteNoeud, contexteAnalyse)
-            );
-        }
-
-        if (t.isBinaryExpression(noeud) && noeud.operator === '+') {
-            return this.argumentEstURLDangereuse(noeud.left, contexteNoeud, contexteAnalyse) ||
-                   this.argumentEstURLDangereuse(noeud.right, contexteNoeud, contexteAnalyse);
-        }
-
-        // Gestion des expressions logiques (||, &&, ??)
-if (t.isLogicalExpression(noeud)) {
-    const operateur = (noeud as t.LogicalExpression).operator;
-    if (operateur === '||' || operateur === '??') {
-        return this.argumentEstURLDangereuse(noeud.left, contexteNoeud, contexteAnalyse);
-    }
-    if (operateur === '&&') {
-        return this.argumentEstURLDangereuse(noeud.left, contexteNoeud, contexteAnalyse) ||
-               this.argumentEstURLDangereuse(noeud.right, contexteNoeud, contexteAnalyse);
-    }
-}
-
-        return false;
-    }
-
-    /**
-     * Détermine si un nom de variable représente une URL potentiellement dangereuse
-     */
-    private estVariableURLDangereuse(
-        nomVariable: string,
-        contexteNoeud: NoeudAvecContexte,
-        contexteAnalyse: ContexteAnalyse
-    ): boolean {
-        const nomMin = nomVariable.toLowerCase();
-
-        // Noms sécurisés — ne pas signaler
-        for (const pattern of this.patternsURLSecurisee) {
-            if (pattern.test(nomVariable)) {
-                return false;
-            }
-        }
-
-        // Sources d'entrée directes
-        for (const source of this.sourcesEntreeURL) {
-            if (nomMin.startsWith(source.toLowerCase()) || nomMin === source.toLowerCase()) {
-                return true;
-            }
-        }
-
-        // Patterns de noms d'URL dangereux
-        for (const pattern of this.patternsNomURLDangereuse) {
-            if (pattern.test(nomVariable)) {
-                return true;
-            }
-        }
-
-        // Analyse de portée — la variable est-elle initialisée depuis une source dangereuse ?
-        const declaration = contexteNoeud.portee.get(nomVariable);
-        if (declaration && t.isVariableDeclarator(declaration) && declaration.init) {
-            return this.argumentEstURLDangereuse(declaration.init, contexteNoeud, contexteAnalyse);
-        }
-
-        return false;
+    /** Vrai si l'utilisateur choisit le site vers lequel on redirige */
+    private estURLUtilisateur(noeud: t.Node, contexteNoeud: NoeudAvecContexte): boolean {
+        return !hoteEstFixe(noeud, contexteNoeud) && estEntreeUtilisateur(noeud, contexteNoeud);
     }
 
     /**
@@ -712,24 +426,6 @@ if (t.isLogicalExpression(noeud)) {
             }
         }
 
-        return false;
-    }
-
-    /**
-     * Vérifie si le contexte actuel est un appel de redirection
-     */
-    private estUtiliseDansContexteRedirection(contexteNoeud: NoeudAvecContexte): boolean {
-        for (const parent of contexteNoeud.parents) {
-            if (t.isCallExpression(parent)) {
-                const nomMethode = this.obtenirNomMethode(parent.callee);
-                const nomObjet = this.obtenirNomObjet(parent.callee);
-                const redirectMethods = ['redirect', 'push', 'replace'];
-                const redirectObjects = ['res', 'response', 'router', 'NextResponse'];
-                if (redirectMethods.includes(nomMethode) && redirectObjects.includes(nomObjet)) {
-                    return true;
-                }
-            }
-        }
         return false;
     }
 

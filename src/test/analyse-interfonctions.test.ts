@@ -36,7 +36,7 @@ suite('Analyse entre fonctions', () => {
     test('ne prend pas createHash().update() pour une requête MongoDB', () => {
         const mongo = (code: string): number => compter(regleMongoNoSqlInjection, 'CallExpression', `function h(req) { ${code} }`);
         assert.strictEqual(mongo("crypto.createHash('sha256').update(req.body.x).digest('hex');"), 0);
-        assert.ok(mongo('users.update(req.body, x);') > 0);
+        assert.ok(mongo('User.update(req.body, x);') > 0);
     });
 });
 

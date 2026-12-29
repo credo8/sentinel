@@ -439,9 +439,9 @@ export class RegleCryptoFaible implements RegleSecurite {
     /** Détecte si le nœud est dans un contexte de clé cryptographique */
     private estDansContexteCleCrypto(contexteNoeud: NoeudAvecContexte): boolean {
         for (const parent of contexteNoeud.parents) {
-            if (t.isVariableDeclarator(parent) && t.isIdentifier(parent.id)) {
-                const nom = parent.id.name.toLowerCase();
-                if (/key|cle|secret|cipher|encrypt|decrypt|aes|des|hmac/i.test(nom)) { return true; }
+            // const cle = '…' : pas les textes rangés dans un tableau KEYWORDS
+            if (parent === contexteNoeud.parents[0] && t.isVariableDeclarator(parent) && t.isIdentifier(parent.id)) {
+                if (/key|cle|secret|cipher|encrypt|decrypt|aes|hmac/i.test(parent.id.name)) { return true; }
             }
             if (t.isCallExpression(parent)) {
                 const nom = this.obtenirNomCompletAppel(parent.callee);
@@ -508,15 +508,8 @@ export class RegleCryptoFaible implements RegleSecurite {
     }
 
     private ressembleACleCodeeEnDur(valeur: string): boolean {
-        // Clé qui ressemble à une clé codée en dur (pattern répétitif, hex, etc.)
-        const patternsCleCodee = [
-            /^[0-9a-fA-F]+$/,          // Hex pur
-            /^[A-Za-z0-9+/]+=*$/,       // Base64
-            /(.)\1{3,}/,                 // Caractères répétés (0000..., aaaa...)
-            /^[a-z0-9_\-]+$/,            // Clé simple lowercase
-            /123456|password|secret|key/i
-        ];
-        return patternsCleCodee.some(p => p.test(valeur));
+        // Un identifiant sans chiffre (« exclusiveMaximum ») n'est pas une clé
+        return /(.)\1{3,}|password|secret|key/i.test(valeur) || (/\d/.test(valeur) && /^[A-Za-z0-9+/_-]+=*$/.test(valeur));
     }
 
     // ===========================================================================

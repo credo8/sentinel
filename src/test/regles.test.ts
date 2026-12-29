@@ -314,9 +314,10 @@ suite('Regles Detection', () => {
             const req = { query: { file: '../../etc/passwd' } };
             const logFile = req.query.file;
             const filePath = '/var/logs/' + logFile;
+            fs.readFile(filePath, 'utf8', () => {});
         `;
 
-        const vulns = analyserRegle(reglePathTraversal, code, 'BinaryExpression');
+        const vulns = analyserRegle(reglePathTraversal, code, 'CallExpression');
         assert.ok(vulns.some((v) => v.idRegle === 'path-traversal'));
     });
 

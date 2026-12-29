@@ -9,7 +9,7 @@ import {
     RessourceApprentissage
 } from '../types/Vulnerabilite';
 import { NoeudAvecContexte } from '../analyseur/ParseurAST';
-import { moteurTaintInterFonctions } from '../analyseur/MoteurTaintInterFonctions';
+import { estEntreeUtilisateur } from '../analyseur/MoteurTaintInterFonctions';
 import { ContexteAnalyse } from '../types/Vulnerabilite';
 
 /**
@@ -92,32 +92,6 @@ export class ReglePrototypePollution implements RegleSecurite {
         'R.merge', 'R.mergeDeepRight', 'R.mergeDeepLeft'
     ];
 
-    /** Clés de prototype sensibles — leur présence dans une clé dynamique est suspecte */
-    private clesSensibles = new Set([
-        '__proto__', 'constructor', 'prototype',
-        '__defineGetter__', '__defineSetter__',
-        '__lookupGetter__', '__lookupSetter__'
-    ]);
-
-    // ---------------------------------------------------------------------------
-    // Sources d'entrée utilisateur
-    // ---------------------------------------------------------------------------
-
-    private sourcesEntree = [
-        'req.body', 'req.query', 'req.params', 'req.headers', 'req.cookies',
-        'request.body', 'request.query', 'request.params',
-        'ctx.body', 'ctx.query', 'ctx.request.body',
-        'args', 'input', 'data', 'payload',
-        'userInput', 'userdata', 'formData',
-        'event.body', 'event.data', 'event.queryStringParameters'
-    ];
-
-    private patternsVariablesSuspectes: RegExp[] = [
-        /^body$/i, /^payload$/i, /^input$/i, /^data$/i,
-        /userInput/i, /^formData$/i, /^userData$/i,
-        /^params$/i, /^query$/i, /^args$/i
-    ];
-
     // ===========================================================================
     // Méthode principale d'analyse
     // ===========================================================================
@@ -134,12 +108,6 @@ export class ReglePrototypePollution implements RegleSecurite {
         // Assignation : obj[cle] = valeur, obj.__proto__ = x, Object.setPrototypeOf
         if (t.isAssignmentExpression(noeud)) {
             const vuln = this.analyserAssignation(noeud, contexteNoeud, contexteAnalyse);
-            if (vuln) { vulnerabilites.push(vuln); }
-        }
-
-        // Spread dans un objet littéral : { ...req.body } ou { ...defaults, ...req.body }
-        if (t.isObjectExpression(noeud)) {
-            const vuln = this.analyserSpreadObjet(noeud, contexteNoeud, contexteAnalyse);
             if (vuln) { vulnerabilites.push(vuln); }
         }
 
@@ -182,7 +150,7 @@ export class ReglePrototypePollution implements RegleSecurite {
         // -----------------------------------------------------------------------
         if (nomMethode === 'Object.assign' && appel.arguments.length >= 2) {
             const source = appel.arguments[1];
-            if (this.argEstSourceUtilisateur(source as t.Node, contexteNoeud, contexteAnalyse)) {
+            if (estEntreeUtilisateur(source, contexteNoeud, { structure: true })) {
                 vulnerabilites.push(this.construireVulnerabilite(
                     appel, 'assign_objet', contexteNoeud, contexteAnalyse,
                     'Object.assign() fusionne des données utilisateur dans un objet cible — risque de pollution de prototype'
@@ -195,7 +163,7 @@ export class ReglePrototypePollution implements RegleSecurite {
         // -----------------------------------------------------------------------
         if (nomMethode === 'Object.defineProperty' && appel.arguments.length >= 2) {
             const nomProp = appel.arguments[1];
-            if (this.argEstSourceUtilisateur(nomProp as t.Node, contexteNoeud, contexteAnalyse)) {
+            if (estEntreeUtilisateur(nomProp, contexteNoeud)) {
                 vulnerabilites.push(this.construireVulnerabilite(
                     appel, 'define_property', contexteNoeud, contexteAnalyse,
                     'Object.defineProperty() avec un nom de propriété contrôlé par l\'utilisateur'
@@ -208,7 +176,7 @@ export class ReglePrototypePollution implements RegleSecurite {
         // -----------------------------------------------------------------------
         if (nomMethode === 'Object.setPrototypeOf' && appel.arguments.length >= 2) {
             const protoArg = appel.arguments[1];
-            if (this.argEstSourceUtilisateur(protoArg as t.Node, contexteNoeud, contexteAnalyse)) {
+            if (estEntreeUtilisateur(protoArg, contexteNoeud, { structure: true })) {
                 vulnerabilites.push(this.construireVulnerabilite(
                     appel, 'set_prototype', contexteNoeud, contexteAnalyse,
                     'Object.setPrototypeOf() avec prototype contrôlé par l\'utilisateur'
@@ -226,7 +194,7 @@ export class ReglePrototypePollution implements RegleSecurite {
             // La dernière source est souvent l'entrée utilisateur
             const sources = appel.arguments.slice(1);
             for (const src of sources) {
-                if (this.argEstSourceUtilisateur(src as t.Node, contexteNoeud, contexteAnalyse)) {
+                if (estEntreeUtilisateur(src, contexteNoeud, { structure: true })) {
                     const typePollution: TypePollution = estMergeMembre && nomMethode.startsWith('_.')
                         ? 'merge_lodash'
                         : 'merge_objet';
@@ -245,7 +213,7 @@ export class ReglePrototypePollution implements RegleSecurite {
         if (nomMethode === 'JSON.parse' && appel.arguments.length > 0) {
             const arg = appel.arguments[0];
             if (
-                this.argEstSourceUtilisateur(arg as t.Node, contexteNoeud, contexteAnalyse) &&
+                estEntreeUtilisateur(arg, contexteNoeud, { structure: true }) &&
                 this.estDansContexteMerge(contexteNoeud)
             ) {
                 vulnerabilites.push(this.construireVulnerabilite(
@@ -261,7 +229,7 @@ export class ReglePrototypePollution implements RegleSecurite {
         if (nomMethode === 'Object.keys' && appel.arguments.length > 0) {
             const arg = appel.arguments[0];
             if (
-                this.argEstSourceUtilisateur(arg as t.Node, contexteNoeud, contexteAnalyse) &&
+                estEntreeUtilisateur(arg, contexteNoeud, { structure: true }) &&
                 this.estDansContexteCopie(contexteNoeud)
             ) {
                 vulnerabilites.push(this.construireVulnerabilite(
@@ -289,7 +257,8 @@ export class ReglePrototypePollution implements RegleSecurite {
         // obj.__proto__ = userInput — assignation directe du prototype
         // -----------------------------------------------------------------------
         if (t.isMemberExpression(cible) && !cible.computed) {
-            if (t.isIdentifier(cible.property) && this.clesSensibles.has(cible.property.name)) {
+            // Enfant.prototype = … et .constructor = … sont l'héritage JavaScript normal
+            if (t.isIdentifier(cible.property) && cible.property.name === '__proto__') {
                 return this.construireVulnerabilite(
                     assignation, 'assignation_proto_direct', contexteNoeud, contexteAnalyse,
                     `Assignation directe à la propriété sensible "${cible.property.name}" — pollution de prototype`
@@ -302,14 +271,14 @@ export class ReglePrototypePollution implements RegleSecurite {
         // -----------------------------------------------------------------------
         if (t.isMemberExpression(cible) && cible.computed) {
             const cle = cible.property;
-            if (this.argEstSourceUtilisateur(cle, contexteNoeud, contexteAnalyse)) {
+            if (estEntreeUtilisateur(cle, contexteNoeud)) {
                 return this.construireVulnerabilite(
                     assignation, 'acces_crochet_dynamique', contexteNoeud, contexteAnalyse,
                     'Assignation de propriété avec clé dynamique contrôlée par l\'utilisateur — __proto__ injectable'
                 );
             }
             // Clé littérale mais sensible
-            if (t.isStringLiteral(cle) && this.clesSensibles.has(cle.value)) {
+            if (t.isStringLiteral(cle) && cle.value === '__proto__') {
                 return this.construireVulnerabilite(
                     assignation, 'assignation_proto_direct', contexteNoeud, contexteAnalyse,
                     `Assignation par crochet sur clé sensible "${cle.value}" — pollution de prototype directe`
@@ -317,28 +286,6 @@ export class ReglePrototypePollution implements RegleSecurite {
             }
         }
 
-        return null;
-    }
-
-    // ===========================================================================
-    // Analyse du spread dans un objet littéral
-    // ===========================================================================
-
-    private analyserSpreadObjet(
-        objet: t.ObjectExpression,
-        contexteNoeud: NoeudAvecContexte,
-        contexteAnalyse: ContexteAnalyse
-    ): Vulnerabilite | null {
-        for (const prop of objet.properties) {
-            if (t.isSpreadElement(prop)) {
-                if (this.argEstSourceUtilisateur(prop.argument, contexteNoeud, contexteAnalyse)) {
-                    return this.construireVulnerabilite(
-                        objet, 'spread_corps', contexteNoeud, contexteAnalyse,
-                        'Spread d\'objet utilisateur dans un littéral objet : { ...req.body } — propriétés __proto__ copiées'
-                    );
-                }
-            }
-        }
         return null;
     }
 
@@ -364,7 +311,7 @@ export class ReglePrototypePollution implements RegleSecurite {
         if (!t.isCallExpression(boucle.right)) { return null; }
         const appel = boucle.right as t.CallExpression;
         const nomAppel = this.obtenirNomCompletAppel(appel.callee);
-        if (nomAppel !== 'Object.keys') { return null; }
+        if (nomAppel !== 'Object.keys' || !estEntreeUtilisateur(appel.arguments[0], contexteNoeud, { structure: true })) { return null; }
 
         // Vérifier via l'AST que le corps contient une assignation avec crochet dynamique
         if (!this.corpsContiendAssignationDynamique(boucle.body)) { return null; }
@@ -408,6 +355,9 @@ export class ReglePrototypePollution implements RegleSecurite {
 
         const lignes = contexteAnalyse.contenu.split('\n');
         const corpsCode = lignes.slice(Math.max(0, debut - 1), fin).join('\n');
+
+        // Une copie à un seul niveau ne peut pas atteindre Object.prototype
+        if (corpsCode.split(`${fn.id.name}(`).length < 3) { return null; }
 
         // Doit contenir Object.keys(
         if (!corpsCode.includes('Object.keys(')) { return null; }
@@ -454,75 +404,13 @@ export class ReglePrototypePollution implements RegleSecurite {
         contexteAnalyse: ContexteAnalyse
     ): Vulnerabilite | null {
         // Vérifier si l'objet itéré est une source utilisateur
-        if (this.argEstSourceUtilisateur(boucle.right, contexteNoeud, contexteAnalyse)) {
+        if (this.corpsContiendAssignationDynamique(boucle.body) && estEntreeUtilisateur(boucle.right, contexteNoeud, { structure: true })) {
             return this.construireVulnerabilite(
                 boucle, 'copie_proprietes_boucle', contexteNoeud, contexteAnalyse,
                 'Boucle for…in sur un objet utilisateur copiant ses propriétés — __proto__ et constructor inclus'
             );
         }
         return null;
-    }
-
-    // ===========================================================================
-    // Détection des sources d'entrée utilisateur
-    // ===========================================================================
-
-    private argEstSourceUtilisateur(
-        noeud: t.Node | t.Expression | t.SpreadElement | t.JSXNamespacedName | t.ArgumentPlaceholder,
-        contexteNoeud: NoeudAvecContexte,
-        contexteAnalyse: ContexteAnalyse
-    ): boolean {
-        // Appel à une fonction du projet qui renvoie une entrée utilisateur : getId(req)
-        if (moteurTaintInterFonctions.appelRetourneEntree(noeud, contexteNoeud)) {
-            return true;
-        }
-
-        if (t.isMemberExpression(noeud)) {
-            const nom = this.obtenirNomCompletMembre(noeud);
-            if (this.estSourceConnue(nom)) { return true; }
-        }
-
-        if (t.isIdentifier(noeud)) {
-            if (this.estSourceConnue(noeud.name)) { return true; }
-            if (this.nomVariableEstSuspect(noeud.name)) { return true; }
-            const decl = contexteNoeud.portee.get(noeud.name);
-            if (decl) { return this.declarationEstSource(decl, contexteNoeud, contexteAnalyse); }
-        }
-
-        // JSON.parse(userInput) est lui-même une source si l'argument l'est
-        if (t.isCallExpression(noeud)) {
-            const nom = this.obtenirNomCompletAppel(noeud.callee);
-            if (nom === 'JSON.parse' && noeud.arguments.length > 0) {
-                return this.argEstSourceUtilisateur(noeud.arguments[0] as t.Node, contexteNoeud, contexteAnalyse);
-            }
-        }
-
-        return false;
-    }
-
-    private declarationEstSource(
-        decl: t.Node,
-        contexteNoeud: NoeudAvecContexte,
-        contexteAnalyse: ContexteAnalyse
-    ): boolean {
-        if (t.isVariableDeclarator(decl) && decl.init) {
-            return this.argEstSourceUtilisateur(decl.init, contexteNoeud, contexteAnalyse);
-        }
-        return false;
-    }
-
-    private estSourceConnue(nom: string): boolean {
-        const nomNorm = nom.toLowerCase();
-        for (const source of this.sourcesEntree) {
-            if (nomNorm === source.toLowerCase() || nomNorm.startsWith(source.toLowerCase() + '.')) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private nomVariableEstSuspect(nom: string): boolean {
-        return this.patternsVariablesSuspectes.some(p => p.test(nom));
     }
 
     // ===========================================================================
@@ -542,18 +430,12 @@ export class ReglePrototypePollution implements RegleSecurite {
     }
 
     private estDansContexteCopie(contexteNoeud: NoeudAvecContexte): boolean {
-        for (const parent of contexteNoeud.parents) {
-            // forEach(k => obj[k] = ...)
-            if (t.isCallExpression(parent)) {
-                const nom = this.obtenirNomCompletAppel(parent.callee);
-                if (nom.endsWith('.forEach') || nom.endsWith('.reduce') || nom.endsWith('.map')) {
-                    return true;
-                }
-            }
-            // for (const k in obj) { cible[k] = ... }
-            if (t.isForInStatement(parent)) { return true; }
-        }
-        return false;
+        // Object.keys(x).forEach(k => { cible[k] = x[k]; })
+        const appel = contexteNoeud.parents.find((p): p is t.CallExpression => t.isCallExpression(p));
+        const rappel = appel?.arguments[0];
+        return t.isFunction(rappel) && this.corpsContiendAssignationDynamique(
+            t.isBlockStatement(rappel.body) ? rappel.body : t.expressionStatement(rappel.body as t.Expression)
+        );
     }
 
     // ===========================================================================

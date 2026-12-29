@@ -9,7 +9,7 @@ import {
     RessourceApprentissage
 } from '../types/Vulnerabilite';
 import { NoeudAvecContexte } from '../analyseur/ParseurAST';
-import { moteurTaintInterFonctions } from '../analyseur/MoteurTaintInterFonctions';
+import { estEntreeUtilisateur, moteurTaintInterFonctions } from '../analyseur/MoteurTaintInterFonctions';
 import { ContexteAnalyse } from '../types/Vulnerabilite';
 
 /**
@@ -130,31 +130,6 @@ export class ReglePathTraversal implements RegleSecurite {
     ];
 
     // -------------------------------------------------------------------------
-    // Sources d'entrée utilisateur contrôlables
-    // -------------------------------------------------------------------------
-
-    /** Sources d'entrée HTTP (Express, Fastify, Koa, NestJS) */
-    private readonly sourcesRequete = [
-        'req.params', 'req.query', 'req.body', 'req.headers', 'req.cookies',
-        'request.params', 'request.query', 'request.body', 'request.headers',
-        'ctx.params', 'ctx.query', 'ctx.request.body', 'ctx.headers',
-        'event.body', 'event.pathParameters', 'event.queryStringParameters'
-    ];
-
-    /** Sources CLI et environnement */
-    private readonly sourcesCLI = [
-        'process.argv'
-    ];
-
-    /** Noms de variables heuristiques indiquant une entrée utilisateur */
-    private readonly nomsVariablesSuspects = [
-        /^(file|path|filepath|filename|dir|directory|folder)s?$/i,
-        /^(input|userInput|clientInput|rawPath|rawFile)s?$/i,
-        /^(param|query|body|request|route|url)s?$/i,
-        /^(upload|asset|resource|page|view|template)s?$/i
-    ];
-
-    // -------------------------------------------------------------------------
     // Méthode principale d'analyse
     // -------------------------------------------------------------------------
 
@@ -163,16 +138,6 @@ export class ReglePathTraversal implements RegleSecurite {
 
         if (t.isCallExpression(noeud)) {
             vulns.push(...this.analyserAppelFonction(noeud, contexteNoeud, contexteAnalyse));
-        }
-
-        if (t.isBinaryExpression(noeud) && noeud.operator === '+') {
-            const vuln = this.analyserConcatenationChemin(noeud, contexteNoeud, contexteAnalyse);
-            if (vuln) { vulns.push(vuln); }
-        }
-
-        if (t.isTemplateLiteral(noeud)) {
-            const vuln = this.analyserTemplateLiteralChemin(noeud, contexteNoeud, contexteAnalyse);
-            if (vuln) { vulns.push(vuln); }
         }
 
         return vulns;
@@ -195,7 +160,7 @@ export class ReglePathTraversal implements RegleSecurite {
         if (nomMethode === 'require' && appel.arguments.length > 0) {
             const arg = appel.arguments[0];
             if (!t.isSpreadElement(arg) && !t.isArgumentPlaceholder(arg)) {
-                if (!t.isStringLiteral(arg) && this.expressionEstEntreeUtilisateur(arg, contexteNoeud)) {
+                if (!t.isStringLiteral(arg) && estEntreeUtilisateur(arg, contexteNoeud)) {
                     vulns.push(this.creerVulnerabilite(
                         appel, 'require_dynamique',
                         'require() avec un chemin contrôlé par l\'utilisateur — chargement de module arbitraire possible',
@@ -210,7 +175,7 @@ export class ReglePathTraversal implements RegleSecurite {
         if (t.isCallExpression(appel) && t.isImport(appel.callee)) {
             const arg = appel.arguments[0];
             if (arg && !t.isSpreadElement(arg) && !t.isArgumentPlaceholder(arg)) {
-                if (!t.isStringLiteral(arg) && this.expressionEstEntreeUtilisateur(arg, contexteNoeud)) {
+                if (!t.isStringLiteral(arg) && estEntreeUtilisateur(arg, contexteNoeud)) {
                     vulns.push(this.creerVulnerabilite(
                         appel, 'import_dynamique',
                         'import() dynamique avec un chemin contrôlé par l\'utilisateur',
@@ -229,7 +194,7 @@ export class ReglePathTraversal implements RegleSecurite {
         }
 
         // --- Sinks fs.*, express.sendFile, etc. ---
-        const sink = this.trouverSink(nomMethode);
+        const sink = this.trouverSink(nomMethode, nomComplet);
         if (sink) {
             const vuln = this.analyserSinkFichier(appel, sink, nomComplet, contexteNoeud, contexteAnalyse);
             if (vuln) { vulns.push(vuln); }
@@ -257,17 +222,21 @@ export class ReglePathTraversal implements RegleSecurite {
         // Chercher un argument contrôlé par l'utilisateur dans la liste
         const argsDangereux = appel.arguments.filter((arg): arg is t.Expression => {
             if (t.isSpreadElement(arg) || t.isArgumentPlaceholder(arg)) { return false; }
-            return this.expressionEstEntreeUtilisateur(arg, contexteNoeud);
+            return estEntreeUtilisateur(arg, contexteNoeud);
         });
 
-        if (argsDangereux.length === 0) { return null; }
+        // fs.readFile(path.join(…)) : déjà signalé par fs.readFile
+        const parent = contexteNoeud.parents[0];
+        if (t.isCallExpression(parent) && this.trouverSink(this.obtenirNomMethode(parent.callee), this.obtenirNomComplet(parent.callee))) { return null; }
+
+        if (argsDangereux.length === 0 || moteurTaintInterFonctions.resultatEstVerifie(contexteNoeud)) { return null; }
 
         // path.resolve avec entrée utilisateur directe : critique
         if (nomMethode === 'resolve') {
             // Si le premier argument (et unique) vient de l'utilisateur → critique
             const premierArg = appel.arguments[0];
             if (!t.isSpreadElement(premierArg) && !t.isArgumentPlaceholder(premierArg) &&
-                this.expressionEstEntreeUtilisateur(premierArg, contexteNoeud)) {
+                estEntreeUtilisateur(premierArg, contexteNoeud)) {
                 return this.creerVulnerabilite(
                     appel, 'resolve_utilisateur',
                     'path.resolve() avec une entrée utilisateur directe — chemin absolu arbitraire possible',
@@ -304,7 +273,7 @@ export class ReglePathTraversal implements RegleSecurite {
         // Chemin statique → pas vulnérable
         if (t.isStringLiteral(argChemin)) { return null; }
 
-        if (!this.expressionEstEntreeUtilisateur(argChemin, contexteNoeud)) { return null; }
+        if (!estEntreeUtilisateur(argChemin, contexteNoeud)) { return null; }
 
         const severite: Severite = sink.risque === 'critique' ? 'CRITIQUE' : 'HAUTE';
         const confidence = sink.risque === 'critique' ? 92 : 80;
@@ -316,104 +285,6 @@ export class ReglePathTraversal implements RegleSecurite {
             `${sink.description} (${nomComplet}) avec un chemin contrôlé par l\'utilisateur — ` +
             'traversée de répertoire et accès à des fichiers sensibles possible',
             severite, confidence, contexteNoeud, contexteAnalyse
-        );
-    }
-
-    // -------------------------------------------------------------------------
-    // Concaténation de chemin : baseDir + '/' + userInput
-    // -------------------------------------------------------------------------
-
-    private analyserConcatenationChemin(
-        expression: t.BinaryExpression,
-        contexteNoeud: NoeudAvecContexte,
-        contexteAnalyse: ContexteAnalyse
-    ): Vulnerabilite | null {
-        // Vérifier que la concaténation ressemble à une construction de chemin
-        if (!this.ressembleACheminConcatene(expression)) { return null; }
-
-        // Vérifier qu'au moins un opérande vient de l'utilisateur
-        if (!this.concatenationContientEntreeUtilisateur(expression, contexteNoeud)) { return null; }
-
-        return this.creerVulnerabilite(
-            expression, 'concatenation_directe',
-            'Concaténation de chaîne pour construire un chemin de fichier avec une entrée utilisateur — ' +
-            'utiliser path.join() avec vérification du répertoire de base',
-            'HAUTE', 82, contexteNoeud, contexteAnalyse
-        );
-    }
-
-    private ressembleACheminConcatene(expr: t.BinaryExpression): boolean {
-        const contientSeparateurOuDir = (n: t.Node): boolean => {
-            if (t.isStringLiteral(n)) {
-                return /[\/\\]|__dirname|__filename|uploads|public|static|tmp|var|files/i.test(n.value);
-            }
-            if (t.isIdentifier(n)) {
-                return /^(baseDir|rootDir|uploadDir|staticDir|publicDir|__dirname|dir|folder)$/i.test(n.name);
-            }
-            if (t.isMemberExpression(n)) {
-                const nom = this.obtenirNomComplet(n);
-                return /dirname|basedir|rootdir/i.test(nom);
-            }
-            if (t.isBinaryExpression(n) && n.operator === '+') {
-                return contientSeparateurOuDir(n.left) || contientSeparateurOuDir(n.right);
-            }
-            return false;
-        };
-        return contientSeparateurOuDir(expr.left) || contientSeparateurOuDir(expr.right);
-    }
-
-    private concatenationContientEntreeUtilisateur(
-        expr: t.BinaryExpression,
-        contexteNoeud: NoeudAvecContexte
-    ): boolean {
-        const verifier = (n: t.Node): boolean => {
-            if (t.isBinaryExpression(n) && n.operator === '+') {
-                return verifier(n.left) || verifier(n.right);
-            }
-            return this.expressionEstEntreeUtilisateur(n, contexteNoeud);
-        };
-        return verifier(expr.left) || verifier(expr.right);
-    }
-
-    // -------------------------------------------------------------------------
-    // Template literal : `${baseDir}/${userInput}`
-    // -------------------------------------------------------------------------
-
-    private analyserTemplateLiteralChemin(
-        template: t.TemplateLiteral,
-        contexteNoeud: NoeudAvecContexte,
-        contexteAnalyse: ContexteAnalyse
-    ): Vulnerabilite | null {
-        if (template.expressions.length === 0) { return null; }
-
-        // Vérifier que les parties fixes ressemblent à un chemin
-        const partiesFixesChemins = template.quasis.some(q =>
-            /[\/\\]|uploads|files|public|static|tmp/i.test(q.value.raw)
-        );
-        if (!partiesFixesChemins) { return null; }
-
-        // Vérifier qu'au moins une expression provient de l'utilisateur
-        const expressionDangereuse = template.expressions.some(expr =>
-            t.isExpression(expr) && this.expressionEstEntreeUtilisateur(expr, contexteNoeud)
-        );
-        if (!expressionDangereuse) { return null; }
-
-        // Vérifier si on est dans un contexte de sink de fichier (parent)
-        const dansContexteSink = contexteNoeud.parents.some(parent => {
-            if (t.isCallExpression(parent)) {
-                const nom = this.obtenirNomMethode(parent.callee);
-                return this.trouverSink(nom) !== null || this.methodesPath.includes(nom);
-            }
-            return false;
-        });
-
-        if (!dansContexteSink) { return null; }
-
-        return this.creerVulnerabilite(
-            template, 'concatenation_directe',
-            'Template literal utilisé pour construire un chemin de fichier avec une entrée utilisateur — ' +
-            'vérifier que le chemin résolu reste dans le répertoire autorisé',
-            'HAUTE', 80, contexteNoeud, contexteAnalyse
         );
     }
 
@@ -431,7 +302,7 @@ export class ReglePathTraversal implements RegleSecurite {
         if (!t.isMemberExpression(appel.callee)) { return null; }
 
         const objetExpression = appel.callee.object;
-        if (!this.expressionEstEntreeUtilisateur(objetExpression, contexteNoeud)) { return null; }
+        if (!estEntreeUtilisateur(objetExpression, contexteNoeud)) { return null; }
 
         // Vérifier que l'argument est un pattern de traversal
         const arg = appel.arguments[0];
@@ -447,117 +318,6 @@ export class ReglePathTraversal implements RegleSecurite {
             'contournable par encodage URL (%2F), doubles encodages, ou chemins Windows (..\\)',
             'MOYENNE', 75, contexteNoeud, contexteAnalyse
         );
-    }
-
-    // -------------------------------------------------------------------------
-    // Détection des entrées utilisateur contrôlables
-    // -------------------------------------------------------------------------
-
-    private expressionEstEntreeUtilisateur(
-        expr: t.Node,
-        contexteNoeud: NoeudAvecContexte
-    ): boolean {
-        // Appel à une fonction du projet qui renvoie une entrée utilisateur : getId(req)
-        if (moteurTaintInterFonctions.appelRetourneEntree(expr, contexteNoeud)) {
-            return true;
-        }
-
-        // Littéral statique → jamais dangereux
-        if (t.isStringLiteral(expr) || t.isNumericLiteral(expr) ||
-            t.isBooleanLiteral(expr) || t.isNullLiteral(expr)) {
-            return false;
-        }
-
-        // TypeScript : assertions de type (expr as Type) et (<Type>expr)
-        // Le cast ne neutralise pas le taint — analyser l'expression interne
-        if (t.isTSAsExpression(expr) || t.isTSTypeAssertion(expr)) {
-            return this.expressionEstEntreeUtilisateur(
-                (expr as t.TSAsExpression | t.TSTypeAssertion).expression,
-                contexteNoeud
-            );
-        }
-
-        // TypeScript : opérateur non-null (expr!) — idem
-        if (t.isTSNonNullExpression(expr)) {
-            return this.expressionEstEntreeUtilisateur(expr.expression, contexteNoeud);
-        }
-
-        // Accès member : req.params.id, req.query.file, req.body.path, event.pathParameters.key
-        if (t.isMemberExpression(expr)) {
-            const nomComplet = this.obtenirNomComplet(expr);
-            if (this.sourcesRequete.some(s => nomComplet.startsWith(s))) { return true; }
-            if (this.sourcesCLI.some(s => nomComplet.startsWith(s))) { return true; }
-            // __dirname seul n'est pas dangereux, mais __dirname + userInput l'est
-            if (/^__dirname/.test(nomComplet)) { return false; }
-        }
-
-        // Identifiant : variable précédemment assignée depuis req.* ou heuristique
-        if (t.isIdentifier(expr)) {
-            const nom = expr.name;
-            // Vérifier dans la portée
-            const declaration = contexteNoeud.portee.get(nom);
-            if (declaration && t.isVariableDeclarator(declaration) && declaration.init) {
-                const init = declaration.init;
-                if (t.isCallExpression(init)) {
-                    const nomInit = this.obtenirNomMethode(init.callee);
-                    // Déjà sanitisé par path.basename() directement → toujours sûr
-                    if (nomInit === 'basename') { return false; }
-                    // path.resolve(baseDir, path.basename(input)) ou
-                    // path.join(baseDir, path.basename(input)) → basename neutralise le traversal
-                    if (['resolve', 'join'].includes(nomInit)) {
-                        const argSecurise = init.arguments.some(arg =>
-                            !t.isSpreadElement(arg) && !t.isArgumentPlaceholder(arg) &&
-                            t.isCallExpression(arg) && this.obtenirNomMethode(arg.callee) === 'basename'
-                        );
-                        if (argSecurise) { return false; }
-                    }
-                }
-                // Si la récursion détecte du taint → retourner immédiatement
-                if (this.expressionEstEntreeUtilisateur(init, contexteNoeud)) { return true; }
-                // Déclaration trouvée et analysée sûre. Ne pas appliquer l'heuristique sur
-                // le nom si l'init est un appel de fonction (CallExpression) ou un accès
-                // membre — ces cas sont couverts par la récursion. Appliquer l'heuristique
-                // uniquement pour les LogicalExpression/BinaryExpression qui ne sont pas
-                // traversés et peuvent cacher un taint (ex: invoiceId || '').
-                if (!t.isLogicalExpression(init) && !t.isBinaryExpression(init) && !t.isIdentifier(init)) {
-                    return false;
-                }
-            }
-            // Heuristique sur le nom : utilisée quand (a) aucune déclaration en portée,
-            // ou (b) la déclaration contient une expression non traversée (LogicalExpression).
-            return this.nomsVariablesSuspects.some(pattern => pattern.test(nom));
-        }
-
-        // Template literal avec expressions
-        if (t.isTemplateLiteral(expr)) {
-            return expr.expressions.some(e =>
-                t.isExpression(e) && this.expressionEstEntreeUtilisateur(e, contexteNoeud)
-            );
-        }
-
-        // Concaténation
-        if (t.isBinaryExpression(expr) && expr.operator === '+') {
-            return this.expressionEstEntreeUtilisateur(expr.left, contexteNoeud) ||
-                   this.expressionEstEntreeUtilisateur(expr.right, contexteNoeud);
-        }
-
-        // Appel de fonction retournant potentiellement une entrée utilisateur
-        if (t.isCallExpression(expr)) {
-            const nomAppel = this.obtenirNomMethode(expr.callee);
-            // path.basename() supprime tous les composants de répertoire → toujours sûr
-            if (nomAppel === 'basename') { return false; }
-            const appelsDangereux = ['getUserInput', 'getParam', 'getQuery', 'getBody', 'readInput'];
-            if (appelsDangereux.some(a => nomAppel.toLowerCase().includes(a.toLowerCase()))) {
-                return true;
-            }
-            // Appel avec arguments dangereux (ex: path.join(baseDir, userInput))
-            return expr.arguments.some(arg =>
-                !t.isSpreadElement(arg) && !t.isArgumentPlaceholder(arg) &&
-                this.expressionEstEntreeUtilisateur(arg, contexteNoeud)
-            );
-        }
-
-        return false;
     }
 
     // -------------------------------------------------------------------------
@@ -910,8 +670,13 @@ export class ReglePathTraversal implements RegleSecurite {
         return '';
     }
 
-    private trouverSink(nomMethode: string): SinkFichier | null {
-        return this.sinksFichiers.find(s => s.nom === nomMethode) ?? null;
+    private trouverSink(nomMethode: string, nomComplet: string): SinkFichier | null {
+        const sink = this.sinksFichiers.find(s => s.nom === nomMethode);
+        if (!sink) { return null; }
+        // modal.open(), storage.access(), page.render() ne touchent pas aux fichiers
+        const objet = nomComplet.split('.').slice(0, -1).join('.');
+        const attendu = sink.module === 'fs' ? /^(fs|fsp|fse|fsPromises|promises)\b/i : /^(res|response|reply)\b/i;
+        return (objet === '' ? sink.module === 'fs' && !/^(open|access|stat|render)$/.test(nomMethode) : attendu.test(objet)) ? sink : null;
     }
 
     private extraireCodeLigne(contenu: string, ligne: number): string {

@@ -9,7 +9,7 @@ import {
     RessourceApprentissage
 } from '../types/Vulnerabilite';
 import { NoeudAvecContexte } from '../analyseur/ParseurAST';
-import { moteurTaintInterFonctions } from '../analyseur/MoteurTaintInterFonctions';
+import { estEntreeUtilisateur, hoteEstFixe } from '../analyseur/MoteurTaintInterFonctions';
 import { ContexteAnalyse } from '../types/Vulnerabilite';
 
 /**
@@ -133,11 +133,6 @@ export class RegleSSRF implements RegleSecurite {
         { nom: 'tls.connect',         type: 'socket_brut', severite: 'haute', description: 'tls.connect() avec hôte utilisateur' },
     ];
 
-    /** Ensemble des noms courts (partie après le dernier point) pour détection rapide */
-    private readonly nomsSinksCourts = new Set(
-        this.sinksHttp.map(s => s.nom.includes('.') ? s.nom.split('.').pop()! : s.nom)
-    );
-
     /** Ensemble des noms complets pour correspondance exacte */
     private readonly nomsSinksComplets = new Set(this.sinksHttp.map(s => s.nom));
 
@@ -149,37 +144,6 @@ export class RegleSSRF implements RegleSecurite {
         'axios', 'http', 'https', 'got', 'superagent', 'urllib',
         'dns', 'socket', 'net', 'tls', 'page', 'browser', 'puppeteer'
     ]);
-
-    // ---------------------------------------------------------------------------
-    // Sources d'entrée utilisateur connues
-    // ---------------------------------------------------------------------------
-
-    /** Préfixes de membres AST identifiés comme sources d'entrée utilisateur */
-    private sourcesEntree = [
-        // Express / Koa / Fastify / Hapi
-        'req.params', 'req.query', 'req.body', 'req.headers', 'req.cookies',
-        'request.params', 'request.query', 'request.body', 'request.headers',
-        'ctx.params', 'ctx.query', 'ctx.body', 'ctx.request.body',
-        // GraphQL resolvers
-        'args', 'context.args', 'info.variableValues', 'parent.args',
-        // gRPC
-        'call.request', 'request.message',
-        // Variables génériques souvent liées à l'URL ou l'hôte cible
-        'userUrl', 'targetUrl', 'destinationUrl', 'webhookUrl', 'callbackUrl',
-        'redirectUrl', 'proxyUrl', 'remoteUrl', 'externalUrl', 'imageUrl',
-        'fetchUrl', 'endpoint', 'host', 'hostname', 'url',
-    ];
-
-    // ---------------------------------------------------------------------------
-    // Patterns sémantiques suspects dans les noms de variables
-    // ---------------------------------------------------------------------------
-
-    private patternsVariablesSuspectes: RegExp[] = [
-        /url$/i, /^url/i, /endpoint/i, /^host$/i, /hostname/i,
-        /webhook/i, /callback/i, /redirect/i, /proxy/i, /remote/i,
-        /target/i, /destination/i, /external/i, /fetchUrl/i,
-        /image.*url/i, /avatar.*url/i, /logo.*url/i, /icon.*url/i
-    ];
 
     // ===========================================================================
     // Méthode principale d'analyse
@@ -217,33 +181,18 @@ export class RegleSSRF implements RegleSecurite {
     ): Vulnerabilite[] {
         const vulnerabilites: Vulnerabilite[] = [];
         const nomMethode = this.obtenirNomCompletAppel(appel.callee);
-        const nomCourt = nomMethode.includes('.') ? nomMethode.split('.').pop()! : nomMethode;
 
         // Recherche du sink correspondant
-        const sink = this.trouverSink(nomMethode) ?? this.trouverSink(nomCourt);
+        const sink = this.trouverSink(nomMethode);
         if (!sink) { return vulnerabilites; }
 
         // -----------------------------------------------------------------------
         // Cas 1 : Premier argument directement contrôlé (fetch(req.body.url))
-        //         Supporte aussi les wrappers String(url), String(req.query.url), etc.
         // -----------------------------------------------------------------------
         if (appel.arguments.length > 0) {
-            let premierArg: t.Node = appel.arguments[0] as t.Node;
+            const premierArg = appel.arguments[0];
 
-            // Déballer String(url) / String(req.query.url) / toString()
-            if (t.isCallExpression(premierArg)) {
-                const appelInterne = premierArg as t.CallExpression;
-                const nomInterne = t.isIdentifier(appelInterne.callee)
-                    ? appelInterne.callee.name
-                    : t.isMemberExpression(appelInterne.callee) && t.isIdentifier((appelInterne.callee as t.MemberExpression).property)
-                        ? ((appelInterne.callee as t.MemberExpression).property as t.Identifier).name
-                        : '';
-                if ((nomInterne === 'String' || nomInterne === 'toString') && appelInterne.arguments.length > 0) {
-                    premierArg = appelInterne.arguments[0] as t.Node;
-                }
-            }
-
-            if (this.argEstSourceUtilisateur(premierArg, contexteNoeud, contexteAnalyse)) {
+            if (!hoteEstFixe(premierArg, contexteNoeud) && estEntreeUtilisateur(premierArg, contexteNoeud)) {
                 vulnerabilites.push(
                     this.construireVulnerabilite(appel, sink, contexteNoeud, contexteAnalyse,
                         `${sink.description} — premier argument contrôlé par l'utilisateur`)
@@ -264,7 +213,7 @@ export class RegleSSRF implements RegleSecurite {
                         t.isIdentifier(prop.key) &&
                         (prop.key.name === 'url' || prop.key.name === 'baseURL')
                     ) {
-                        if (this.argEstSourceUtilisateur(prop.value as t.Node, contexteNoeud, contexteAnalyse)) {
+                        if (!hoteEstFixe(prop.value, contexteNoeud) && estEntreeUtilisateur(prop.value, contexteNoeud)) {
                             vulnerabilites.push(
                                 this.construireVulnerabilite(appel, sink, contexteNoeud, contexteAnalyse,
                                     `${sink.description} — propriété "${prop.key.name}" contrôlée par l'utilisateur`)
@@ -293,7 +242,7 @@ export class RegleSSRF implements RegleSecurite {
         // new WebSocket(userUrl) — connexion vers un service interne
         if (nomConstructeur === 'WebSocket' && newExpr.arguments.length > 0) {
             const arg = newExpr.arguments[0];
-            if (this.argEstSourceUtilisateur(arg as t.Node, contexteNoeud, contexteAnalyse)) {
+            if (estEntreeUtilisateur(arg, contexteNoeud)) {
                 const sink = this.trouverSink('WebSocket')!;
                 return this.construireVulnerabilite(newExpr, sink, contexteNoeud, contexteAnalyse,
                     'Connexion WebSocket vers une URL contrôlée par l\'utilisateur — service interne accessible');
@@ -304,7 +253,8 @@ export class RegleSSRF implements RegleSecurite {
         if (nomConstructeur === 'URL' && newExpr.arguments.length > 0) {
             const arg = newExpr.arguments[0];
             if (
-                this.argEstSourceUtilisateur(arg as t.Node, contexteNoeud, contexteAnalyse) &&
+                !hoteEstFixe(arg, contexteNoeud) &&
+                estEntreeUtilisateur(arg, contexteNoeud) &&
                 this.estDansContexteRequete(contexteNoeud)
             ) {
                 const sinkSynthetique: SinkHttp = {
@@ -322,93 +272,6 @@ export class RegleSSRF implements RegleSecurite {
     }
 
     // ===========================================================================
-    // Suivi de flot de données (taint tracking simplifié)
-    // ===========================================================================
-
-    private argEstSourceUtilisateur(
-        noeud: t.Node,
-        contexteNoeud: NoeudAvecContexte,
-        contexteAnalyse: ContexteAnalyse
-    ): boolean {
-        // Appel à une fonction du projet qui renvoie une entrée utilisateur : getId(req)
-        if (moteurTaintInterFonctions.appelRetourneEntree(noeud, contexteNoeud)) {
-            return true;
-        }
-
-        // Accès membre : req.body.url, req.query.target, etc.
-        if (t.isMemberExpression(noeud)) {
-            const nom = this.obtenirNomCompletMembre(noeud);
-            if (this.estSourceConnue(nom)) { return true; }
-        }
-
-        // Identifiant : variable locale potentiellement contaminée
-        if (t.isIdentifier(noeud)) {
-            if (this.estSourceConnue(noeud.name)) { return true; }
-            if (this.nomVariableEstSuspect(noeud.name)) { return true; }
-            // Suivi dans la portée courante
-            const decl = contexteNoeud.portee.get(noeud.name);
-            if (decl) {
-                return this.declarationEstSourceUtilisateur(decl, contexteNoeud, contexteAnalyse);
-            }
-        }
-
-        // Template literal : `https://api.com/${req.query.path}`
-        if (t.isTemplateLiteral(noeud)) {
-            return noeud.expressions.some(e =>
-                this.argEstSourceUtilisateur(e as t.Node, contexteNoeud, contexteAnalyse)
-            );
-        }
-
-        // Concaténation binaire : "https://" + req.body.host
-        if (t.isBinaryExpression(noeud) && noeud.operator === '+') {
-            return (
-                this.argEstSourceUtilisateur(noeud.left, contexteNoeud, contexteAnalyse) ||
-                this.argEstSourceUtilisateur(noeud.right, contexteNoeud, contexteAnalyse)
-            );
-        }
-
-        // Appel de fonction retournant de l'entrée utilisateur
-        if (t.isCallExpression(noeud)) {
-            const nom = this.obtenirNomCompletAppel(noeud.callee);
-            if (/getParam|getQuery|getBody|getHeader|readBody|parseBody|getInput/i.test(nom)) {
-                return true;
-            }
-            // Résultat de JSON.parse(req.body) utilisé comme URL
-            if (nom === 'JSON.parse' && noeud.arguments.length > 0) {
-                return this.argEstSourceUtilisateur(noeud.arguments[0] as t.Node, contexteNoeud, contexteAnalyse);
-            }
-        }
-
-        return false;
-    }
-
-    private declarationEstSourceUtilisateur(
-        decl: t.Node,
-        contexteNoeud: NoeudAvecContexte,
-        contexteAnalyse: ContexteAnalyse
-    ): boolean {
-        if (t.isVariableDeclarator(decl) && decl.init) {
-            return this.argEstSourceUtilisateur(decl.init, contexteNoeud, contexteAnalyse);
-        }
-        return false;
-    }
-
-    private estSourceConnue(nom: string): boolean {
-        const nomNormalise = nom.toLowerCase();
-        for (const source of this.sourcesEntree) {
-            const sourceNorm = source.toLowerCase();
-            if (nomNormalise === sourceNorm || nomNormalise.startsWith(sourceNorm + '.')) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private nomVariableEstSuspect(nom: string): boolean {
-        return this.patternsVariablesSuspectes.some(p => p.test(nom));
-    }
-
-    // ===========================================================================
     // Détection du contexte de requête HTTP via les nœuds parents
     // ===========================================================================
 
@@ -421,8 +284,6 @@ export class RegleSSRF implements RegleSecurite {
         if (t.isCallExpression(parentImmédiat)) {
             const nom = this.obtenirNomCompletAppel(parentImmédiat.callee);
             if (this.trouverSink(nom) !== null) { return true; }
-            const nomCourt = nom.includes('.') ? nom.split('.').pop()! : nom;
-            if (this.nomsSinksCourts.has(nomCourt)) { return true; }
         }
         return false;
     }
@@ -461,14 +322,11 @@ export class RegleSSRF implements RegleSecurite {
         // Pour les expressions membres (ex : 'app.get', 'db.query'), vérifier que
         // l'objet est bien un client HTTP connu — cela évite de confondre
         // app.get / router.post (Express) avec axios.get / http.get
-        if (nom.includes('.')) {
-            const objetNom = nom.split('.')[0];
-            if (!this.objetsSinkHTTP.has(objetNom)) {
-                return null;
-            }
-        }
+        if (nom.includes('.') && !this.objetsSinkHTTP.has(nom.split('.')[0])) { return null; }
 
-        const nomCourt = nom.includes('.') ? nom.split('.').pop()! : nom;
+        // Un nom seul (get, connect, request) ne désigne un client HTTP que s'il est listé tel quel
+        if (!nom.includes('.')) { return null; }
+        const nomCourt = nom.split('.').pop()!;
         return this.sinksHttp.find(s => {
             const sinkCourt = s.nom.includes('.') ? s.nom.split('.').pop()! : s.nom;
             return sinkCourt === nomCourt;

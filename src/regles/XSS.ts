@@ -9,7 +9,7 @@ import {
     RessourceApprentissage 
 } from '../types/Vulnerabilite';
 import { NoeudAvecContexte } from '../analyseur/ParseurAST';
-import { moteurTaintInterFonctions } from '../analyseur/MoteurTaintInterFonctions';
+import { estConstante, estEntreeUtilisateur, hoteEstFixe } from '../analyseur/MoteurTaintInterFonctions';
 import { ContexteAnalyse } from '../types/Vulnerabilite';
 
 /**
@@ -106,96 +106,6 @@ export class RegleXSS implements RegleSecurite {
             sanitizersRecommandes: ['validateUrl', 'sanitizeUrl']
         },
         
-        // Propriétés à faible risque (mais à surveiller)
-        {
-            nom: 'innerText',
-            type: 'dom',
-            risque: 'faible',
-            sanitizersRecommandes: []
-        },
-        {
-            nom: 'value',
-            type: 'dom',
-            risque: 'faible',
-            sanitizersRecommandes: []
-        }
-    ];
-
-    // Méthodes dangereuses
-    private methodesDangereuses = [
-        'eval',
-        'function',
-        'settimeout',
-        'setinterval',
-        'setimmediate',
-        'execscript'
-    ];
-
-    // Fonctions de sanitization reconnues
-    private sanitizersConnus = [
-        'DOMPurify.sanitize',
-        'sanitizeHtml',
-        'escapeHtml',
-        'escape',
-        'encodeURI',
-        'encodeURIComponent',
-        'escapeString',
-        'validator.escape',
-        'xssFilters',
-        'sanitize'
-    ];
-
-    // Sources d'entrée utilisateur pour XSS
-    private sourcesEntreeXSS = [
-        // Cote serveur (Node/Express)
-        'req.params',
-        'req.query',
-        'req.body',
-        'req.headers',
-        'req.cookies',
-        'request.params',
-        'request.query',
-        'request.body',
-        'request.headers',
-        'request.cookies',
-
-        // URL et navigation
-        'location.href',
-        'location.search',
-        'location.hash',
-        'document.URL',
-        'document.documentURI',
-        'document.baseURI',
-        'window.location',
-        
-        // Formulaires et input
-        'document.forms',
-        'document.getElementById',
-        'document.querySelector',
-        'document.getElementsByTagName',
-        
-        // Cookies et stockage
-        'document.cookie',
-        'localStorage',
-        'sessionStorage',
-        'IndexedDB',
-        
-        // Réseau
-        'XMLHttpRequest',
-        'fetch',
-        'Response',
-        'Request',
-        
-        // Métadonnées
-        'document.referrer',
-        'window.name',
-        'history.state',
-        
-        // Mobile
-        'navigator.userAgent',
-        'navigator.platform',
-        'screen.width',
-        'screen.height'
     ];
 
     // Patterns de payload XSS courants
@@ -206,16 +116,6 @@ export class RegleXSS implements RegleSecurite {
         /data:/i,
         /vbscript:/i,
         /expression\s*\(/i
-    ];
-
-    // Frameworks et bibliothèques avec protection XSS intégrée
-    private frameworksAvecProtection = [
-        'react',
-        'vue',
-        'angular',
-        'svelte',
-        'ember',
-        'preact'
     ];
 
     /**
@@ -243,14 +143,6 @@ export class RegleXSS implements RegleSecurite {
         if (t.isObjectProperty(noeud)) {
             const vuln = this.analyserObjectPropertyXSSStocke(noeud, contexteNoeud, contexteAnalyse);
             if (vuln) { vulnerabilites.push(vuln); }
-        }
-
-        // Détecter les template literals dangereux
-        if (t.isTemplateLiteral(noeud)) {
-            const vuln = this.analyserTemplateLiteral(noeud, contexteNoeud, contexteAnalyse);
-            if (vuln) {
-                vulnerabilites.push(vuln);
-            }
         }
 
         // Détecter les URLs JavaScript dangereuses
@@ -293,44 +185,20 @@ export class RegleXSS implements RegleSecurite {
             return null;
         }
 
-        // Vérifier si la valeur assignée est dangereuse
-        const valeurEstDangereuse = this.valeurEstDangereuseXSS(
-            assignation.right, 
-            contexteNoeud, 
-            contexteAnalyse,
-            proprieteDangereuse.nom
-        );
+        const valeur = assignation.right;
+        const estURL = proprieteDangereuse.type === 'javascript_url';
+        if (estURL && hoteEstFixe(valeur, contexteNoeud)) { return null; }
 
-        const estValeurDynamique = this.estValeurDynamiqueDOM(assignation.right, contexteNoeud);
-        const proprieteTresDangereuse = ['innerHTML', 'outerHTML', 'insertAdjacentHTML'].includes(proprieteDangereuse.nom);
-
-        if (!valeurEstDangereuse && !(proprieteTresDangereuse && estValeurDynamique)) {
-            return null;
-        }
-
-        // Vérifier si la valeur est déjà sanitized
-        const estSanitize = this.valeurEstSanitizee(assignation.right, contexteNoeud);
-        if (estSanitize) {
-            return null;
-        }
-
-        // Vérifier le contexte du framework
-        const framework = contexteAnalyse.metadata.framework;
-        if (framework && this.frameworksAvecProtection.includes(framework)) {
-            // Certains frameworks ont une protection XSS intégrée
-            // Vérifier si c'est une prop spéciale du framework
-            if (this.estPropFrameworkSecurisee(framework, nomPropriete, contexteNoeud)) {
-                return null;
-            }
-        }
+        const utilisateur = estEntreeUtilisateur(valeur, contexteNoeud);
+        // Sans donnée utilisateur visible, seul du HTML construit à l'exécution mérite une remarque
+        if (!utilisateur && (estURL || this.valeurEstSure(valeur, contexteNoeud))) { return null; }
 
         return this.creerVulnerabiliteXSS(
-            assignation,
-            proprieteDangereuse.type,
-            contexteNoeud,
-            contexteAnalyse,
-            `Assignation non sécurisée à ${nomPropriete} avec entrée utilisateur`,
-            proprieteDangereuse
+            assignation, proprieteDangereuse.type, contexteNoeud, contexteAnalyse,
+            utilisateur
+                ? `Donnée utilisateur affectée à ${nomPropriete} sans nettoyage`
+                : `${nomPropriete} reçoit du HTML construit à l'exécution : vérifiez son origine`,
+            proprieteDangereuse, utilisateur ? 'HAUTE' : 'BASSE'
         );
     }
 
@@ -358,10 +226,7 @@ export class RegleXSS implements RegleSecurite {
 
         // La valeur doit provenir d'une source utilisateur
         const valeur = noeud.value;
-        const estDangereuse =
-            this.argEstSourceUtilisateurXSS(valeur, contexteNoeud, contexteAnalyse) ||
-            (t.isIdentifier(valeur) && this.variableVientDeReqBody(valeur.name, contexteNoeud, contexteAnalyse));
-        if (!estDangereuse) { return null; }
+        if (!estEntreeUtilisateur(valeur, contexteNoeud)) { return null; }
 
         // Le grand-parent doit être un appel de stockage (create, insertOne…)
         // parents[0] = ObjectExpression, parents[1] = CallExpression arguments[0]
@@ -374,143 +239,9 @@ export class RegleXSS implements RegleSecurite {
 
         return this.creerVulnerabiliteXSS(
             noeud, 'stocke', contexteNoeud, contexteAnalyse,
-            `XSS stocké — la propriété "${nomProp}" contient des données utilisateur non sanitisées ` +
-            `qui seront stockées puis réaffichées à d'autres utilisateurs.`,
-            null
+            `"${nomProp}" enregistre une donnée utilisateur telle quelle : à échapper si elle est affichée comme du HTML`,
+            null, 'BASSE'
         );
-    }
-
-    /**
-     * Détecte le XSS stocké côté serveur : Model.create/insertOne avec contenu HTML non sanitisé
-     * Couvre Review.create({ content }), db.insertOne({ html }), etc.
-     */
-    private analyserXSSStockeBackend(
-        appel: t.CallExpression,
-        contexteNoeud: NoeudAvecContexte,
-        contexteAnalyse: ContexteAnalyse
-    ): Vulnerabilite | null {
-        const nomMethode = this.obtenirNomMethode(appel.callee);
-        const methodesStockage = ['create', 'insertOne', 'insertMany', 'save', 'findOneAndUpdate', 'updateOne', 'updateMany'];
-        const nomCourt = nomMethode.includes('.') ? nomMethode.split('.').pop()! : nomMethode;
-
-        if (!methodesStockage.includes(nomCourt)) { return null; }
-
-        // Vérifier si on est dans un fichier backend (présence de req., res., router., etc.)
-        const estBackend = /\b(req|res|router|express|prisma|mongoose)\b/.test(contexteAnalyse.contenu);
-        if (!estBackend) { return null; }
-
-        // Champs HTML sensibles susceptibles de stocker du XSS
-        const champsSensibles = new Set(['content', 'html', 'body', 'message', 'text', 'comment', 'description', 'note', 'bio']);
-
-        if (appel.arguments.length === 0) { return null; }
-        const premierArg = appel.arguments[0];
-
-        let argContientChampSensible = false;
-
-        if (t.isObjectExpression(premierArg)) {
-            for (const prop of premierArg.properties) {
-                if (!t.isObjectProperty(prop)) { continue; }
-                const nomProp = t.isIdentifier(prop.key) ? prop.key.name
-                    : t.isStringLiteral(prop.key) ? prop.key.value : '';
-                if (!champsSensibles.has(nomProp.toLowerCase())) { continue; }
-
-                // La valeur vient-elle d'une source utilisateur ?
-                const valeur = prop.value as t.Node;
-                if (this.argEstSourceUtilisateurXSS(valeur, contexteNoeud, contexteAnalyse)) {
-                    argContientChampSensible = true;
-                    break;
-                }
-                // Ou c'est un shorthand { content } → vérifier si content vient de req.body
-                if (t.isIdentifier(valeur) &&
-                    this.variableVientDeReqBody(valeur.name, contexteNoeud, contexteAnalyse)) {
-                    argContientChampSensible = true;
-                    break;
-                }
-            }
-        }
-
-        if (!argContientChampSensible) { return null; }
-
-        return this.creerVulnerabiliteXSS(
-            appel, 'stocke', contexteNoeud, contexteAnalyse,
-            `XSS stocké — ${nomMethode}() enregistre un champ HTML non sanitisé issu de req.body. ` +
-            `Tout visiteur consultant ce contenu exécutera le script injecté.`,
-            null
-        );
-    }
-
-    /**
-     * Vérifie si une variable vient de req.body.
-     * Couvre les deux formes :
-     *   - const content = req.body.content   (MemberExpression directe)
-     *   - const { content } = req.body       (destructuration — cas products.ts)
-     */
-    private variableVientDeReqBody(
-        nom: string,
-        contexteNoeud: NoeudAvecContexte,
-        contexteAnalyse: ContexteAnalyse
-    ): boolean {
-        const decl = contexteNoeud.portee?.get(nom);
-
-        if (decl) {
-            // Cas 1 : const content = req.body.content
-            if (t.isVariableDeclarator(decl) && decl.init) {
-                const init = decl.init;
-                if (t.isMemberExpression(init)) {
-                    const nomInit = this.obtenirNomMembre(init as t.MemberExpression);
-                    if (nomInit.startsWith('req.body') || nomInit.startsWith('request.body')) {
-                        return true;
-                    }
-                }
-            }
-        }
-
-        // Cas 2 (destructuration) : const { content, rating } = req.body
-        // La portée pointe vers l'ObjectProperty du pattern, pas un VariableDeclarator simple.
-        // On utilise le texte source comme fallback fiable.
-        const ligneActuelle = contexteNoeud.position?.debut?.ligne ?? 1;
-        const lignes = contexteAnalyse.contenu.split('\n');
-        // Chercher dans les 20 lignes précédant l'appel .create()
-        const debut = Math.max(0, ligneActuelle - 20);
-        const extrait = lignes.slice(debut, ligneActuelle).join('\n');
-
-        // Matches: { content } = req.body  ou  { content, rating } = req.body
-        const destructRegex = new RegExp(
-            `\\{[^}]*\\b${nom}\\b[^}]*\\}\\s*=\\s*(?:req|request)\\.body`,
-            'i'
-        );
-        if (destructRegex.test(extrait)) { return true; }
-
-        // Matches: req.body.content  ou  request.body[content]
-        const memberRegex = new RegExp(
-            `(?:req|request)\\.body(?:\\.${nom}|\\['${nom}'\\]|\\["${nom}"\\])`,
-            'i'
-        );
-        return memberRegex.test(extrait);
-    }
-
-    private argEstSourceUtilisateurXSS(
-        noeud: t.Node,
-        contexteNoeud: NoeudAvecContexte,
-        contexteAnalyse: ContexteAnalyse
-    ): boolean {
-        if (t.isMemberExpression(noeud)) {
-            const nom = this.obtenirNomMembre(noeud as t.MemberExpression);
-            if (nom.startsWith('req.body') || nom.startsWith('req.query') || nom.startsWith('req.params')) {
-                return true;
-            }
-        }
-        if (t.isIdentifier(noeud)) {
-            return this.sourcesEntreeXSS.some(s => noeud.name === s.split('.').pop());
-        }
-        return false;
-    }
-
-    private obtenirNomMembre(membre: t.MemberExpression): string {
-        const obj = t.isIdentifier(membre.object) ? membre.object.name
-            : t.isMemberExpression(membre.object) ? this.obtenirNomMembre(membre.object) : '';
-        const prop = t.isIdentifier(membre.property) ? membre.property.name : '';
-        return obj ? `${obj}.${prop}` : prop;
     }
 
     /**
@@ -524,107 +255,20 @@ export class RegleXSS implements RegleSecurite {
         const vulnerabilites: Vulnerabilite[] = [];
         const nomMethode = this.obtenirNomMethode(appel.callee);
 
-        // Vérifier les méthodes dangereuses (eval, Function, etc.)
-        if (this.estMethodeDangereuse(nomMethode)) {
-            if (appel.arguments.length > 0) {
-                const premierArg = appel.arguments[0];
-                if (nomMethode.toLowerCase() === 'eval' && !t.isStringLiteral(premierArg)) {
-                    vulnerabilites.push(
-                        this.creerVulnerabiliteXSS(
-                            appel,
-                            'dom',
-                            contexteNoeud,
-                            contexteAnalyse,
-                            'Utilisation de eval() avec un argument dynamique',
-                            null
-                        )
-                    );
-                    return vulnerabilites;
-                }
-                if (this.valeurEstDangereuseXSS(premierArg, contexteNoeud, contexteAnalyse, nomMethode)) {
-                    vulnerabilites.push(
-                        this.creerVulnerabiliteXSS(
-                            appel,
-                            'dom',
-                            contexteNoeud,
-                            contexteAnalyse,
-                            `Utilisation de ${nomMethode} avec entrée utilisateur`,
-                            null
-                        )
-                    );
-                }
-            }
-        }
+        // eval() et setTimeout(texte) sont signalés par la règle d'injection de commande
+        const html = /^writeln?$/.test(nomMethode) && this.estAppelDocument(appel.callee) ? appel.arguments[0]
+            : nomMethode === 'insertAdjacentHTML' ? appel.arguments[1] : undefined;
+        if (!html || this.valeurEstSure(html, contexteNoeud)) { return vulnerabilites; }
 
-        // Vérifier les méthodes DOM comme document.write()
-        if (nomMethode === 'write' || nomMethode === 'writeln') {
-            if (this.estAppelDocument(appel.callee)) {
-                vulnerabilites.push(
-                    this.creerVulnerabiliteXSS(
-                        appel,
-                        'dom',
-                        contexteNoeud,
-                        contexteAnalyse,
-                        `Utilisation de document.${nomMethode}() - méthode dangereuse`,
-                        null
-                    )
-                );
-            }
-        }
-
+        const utilisateur = estEntreeUtilisateur(html, contexteNoeud);
+        vulnerabilites.push(this.creerVulnerabiliteXSS(
+            appel, 'dom', contexteNoeud, contexteAnalyse,
+            utilisateur
+                ? `${nomMethode}() écrit une donnée utilisateur dans la page sans nettoyage`
+                : `${nomMethode}() écrit du HTML construit à l'exécution : vérifiez son origine`,
+            null, utilisateur ? 'HAUTE' : 'BASSE'
+        ));
         return vulnerabilites;
-    }
-
-    /**
-     * Analyse un template literal pour XSS
-     */
-    private analyserTemplateLiteral(
-        template: t.TemplateLiteral,
-        contexteNoeud: NoeudAvecContexte,
-        contexteAnalyse: ContexteAnalyse
-    ): Vulnerabilite | null {
-        // Vérifier si le template est utilisé dans un contexte dangereux
-        const contexteDangereux = this.estDansContexteDangereux(contexteNoeud);
-        if (!contexteDangereux) {
-            return null;
-        }
-
-        // Vérifier si le template contient des expressions dangereuses
-        let contientExpressionDangereuse = false;
-        
-        for (const expression of template.expressions) {
-            if (this.expressionEstDangereuseXSS(expression, contexteNoeud, contexteAnalyse)) {
-                contientExpressionDangereuse = true;
-                break;
-            }
-        }
-
-        if (!contientExpressionDangereuse) {
-            return null;
-        }
-
-        // Vérifier les patterns XSS dans les parties fixes du template
-        for (const quasi of template.quasis) {
-            if (this.contientPatternXSS(quasi.value.raw)) {
-                return this.creerVulnerabiliteXSS(
-                    template,
-                    'reflechi',
-                    contexteNoeud,
-                    contexteAnalyse,
-                    'Template literal contenant des patterns XSS',
-                    null
-                );
-            }
-        }
-
-        return this.creerVulnerabiliteXSS(
-            template,
-            'reflechi',
-            contexteNoeud,
-            contexteAnalyse,
-            'Template literal avec expressions non sécurisées dans un contexte HTML/JavaScript',
-            null
-        );
     }
 
     /**
@@ -728,262 +372,43 @@ export class RegleXSS implements RegleSecurite {
             return null;
         }
 
-        // Vérifier les attributs dangereux
-        const attributsDangereux = [
-            'dangerouslySetInnerHTML',
-            'innerHTML',
-            'outerHTML'
-        ];
+        if (nomAttribut !== 'dangerouslySetInnerHTML' || !t.isJSXExpressionContainer(attribut.value)) { return null; }
 
-        if (attributsDangereux.includes(nomAttribut)) {
-            // Vérifier si la valeur est dangereuse
-            const valeur = attribut.value;
-            if (valeur && this.valeurEstDangereuseXSS(valeur, contexteNoeud, contexteAnalyse, nomAttribut)) {
-                return this.creerVulnerabiliteXSS(
-                    attribut,
-                    'dom',
-                    contexteNoeud,
-                    contexteAnalyse,
-                    `Attribut JSX dangereux: ${nomAttribut}`,
-                    null
-                );
-            }
-        }
+        const expression = attribut.value.expression;
+        const html = t.isObjectExpression(expression)
+            ? expression.properties.find((p): p is t.ObjectProperty => t.isObjectProperty(p) && t.isIdentifier(p.key, { name: '__html' }))?.value
+            : expression;
+        if (!html || this.valeurEstSure(html, contexteNoeud)) { return null; }
 
-        // Vérifier les attributs d'événements avec des strings
-        if (nomAttribut.startsWith('on') && attribut.value) {
-            if (t.isStringLiteral(attribut.value) || t.isTemplateLiteral(attribut.value)) {
-                return this.creerVulnerabiliteXSS(
-                    attribut,
-                    'dom',
-                    contexteNoeud,
-                    contexteAnalyse,
-                    `Événement JSX avec string: ${nomAttribut}`,
-                    null
-                );
-            }
-        }
-
-        return null;
+        const utilisateur = estEntreeUtilisateur(html, contexteNoeud);
+        return this.creerVulnerabiliteXSS(
+            attribut, 'dom', contexteNoeud, contexteAnalyse,
+            utilisateur
+                ? 'dangerouslySetInnerHTML affiche une donnée utilisateur sans nettoyage'
+                : 'dangerouslySetInnerHTML affiche du HTML construit à l\'exécution : nettoyez-le avec DOMPurify',
+            null, utilisateur ? 'HAUTE' : 'MOYENNE'
+        );
     }
 
-    /**
-     * Vérifie si une valeur est dangereuse pour XSS
-     */
-    private valeurEstDangereuseXSS(
-        valeur: t.Node,
-        contexteNoeud: NoeudAvecContexte,
-        contexteAnalyse: ContexteAnalyse,
-        contextePropriete: string
-    ): boolean {
-        // Appel à une fonction du projet qui renvoie une entrée utilisateur : getId(req)
-        if (moteurTaintInterFonctions.appelRetourneEntree(valeur, contexteNoeud)) {
-            return true;
+    /** Vrai si le HTML ne contient que des littéraux et des valeurs nettoyées */
+    private valeurEstSure(valeur: t.Node, contexteNoeud: NoeudAvecContexte): boolean {
+        if (estConstante(valeur, contexteNoeud) || t.isNumericLiteral(valeur)) { return true; }
+        if (t.isTemplateLiteral(valeur)) { return valeur.expressions.every(e => this.valeurEstSure(e, contexteNoeud)); }
+        if (t.isBinaryExpression(valeur)) {
+            return this.valeurEstSure(valeur.left, contexteNoeud) && this.valeurEstSure(valeur.right, contexteNoeud);
         }
-
-        // Identifiers (variables)
-        if (t.isIdentifier(valeur)) {
-            return this.variableEstDangereuseXSS(valeur.name, contexteNoeud, contexteAnalyse);
-        }
-        
-        // Member expressions (obj.prop)
-        if (t.isMemberExpression(valeur)) {
-            const nomComplet = this.obtenirNomCompletMembre(valeur);
-            return this.variableEstDangereuseXSS(nomComplet, contexteNoeud, contexteAnalyse);
-        }
-        
-        // Call expressions
         if (t.isCallExpression(valeur)) {
-            const nomFonction = this.obtenirNomMethode(valeur.callee);
-            
-            // Certaines fonctions retournent de l'entrée utilisateur
-            const fonctionsRetournantEntree = [
-                'getElementById',
-                'querySelector',
-                'getElementsByTagName',
-                'getElementsByClassName',
-                'getAttribute',
-                'getElementsByName'
-            ];
-            
-            if (fonctionsRetournantEntree.includes(nomFonction)) {
-                return true;
-            }
+            const nom = t.isMemberExpression(valeur.callee) ? this.obtenirNomCompletMembre(valeur.callee) : this.obtenirNomMethode(valeur.callee);
+            return nom === 'JSON.stringify' || /saniti[sz]|purif|escape|encode|nettoy|echapp/i.test(nom);
         }
-        
-        // Template literals avec expressions
-        if (t.isTemplateLiteral(valeur)) {
-            return valeur.expressions.length > 0;
-        }
-        
-        // String literals avec patterns XSS
-        if (t.isStringLiteral(valeur)) {
-            return this.contientPatternXSS(valeur.value);
-        }
-        
-        // Binary expressions avec concaténation
-        if (t.isBinaryExpression(valeur) && valeur.operator === '+') {
-            return this.concatenationContientDangerXSS(valeur, contexteNoeud, contexteAnalyse);
-        }
-        
-        return false;
-    }
-
-    /**
-     * Vérifie si une variable est dangereuse pour XSS
-     */
-    private variableEstDangereuseXSS(nomVariable: string, contexteNoeud: NoeudAvecContexte, contexteAnalyse: ContexteAnalyse): boolean {
-        const nomMinuscule = nomVariable.toLowerCase();
-        
-        // Vérifier les sources d'entrée utilisateur
-        for (const source of this.sourcesEntreeXSS) {
-            const sourceMinuscule = source.toLowerCase();
-            const sourceNormalisee = sourceMinuscule.replace(/\./g, '_');
-            const nomAvecUnderscore = nomMinuscule.replace(/\./g, '_');
-
-            if (
-                nomMinuscule.includes(sourceMinuscule) ||
-                nomMinuscule.includes(sourceNormalisee) ||
-                nomAvecUnderscore.includes(sourceNormalisee)
-            ) {
-                return true;
-            }
-        }
-        
-        // Patterns stricts — éviter les faux positifs sur des variables courantes
-        const patternsDangereux = [
-            /user(input|data)/i,
-            /^(rawhtml|unsafehtml|dirtyhtml)$/i,
-            /^(comment|payload|injection)s?$/i,
-            /unvalidated|untrusted|unsafe/i,
-            /from_(client|browser|frontend|user)/i,
-            /external(content|data|input)/i
-        ];
-        
-        for (const pattern of patternsDangereux) {
-            if (pattern.test(nomMinuscule)) {
-                return true;
-            }
-        }
-        
-        // Vérifier dans la portée
-        const declaration = contexteNoeud.portee.get(nomVariable);
-        if (declaration && t.isVariableDeclarator(declaration) && declaration.init) {
-            return this.valeurEstDangereuseXSS(
-                declaration.init,
-                contexteNoeud,
-                contexteAnalyse,
-                ''
-            );
-        }
-        
-        return false;
-    }
-
-    /**
-     * Vérifie si une valeur est déjà sanitizée
-     */
-    /**
-     * Valeur dynamique potentiellement controllable dans un sink DOM
-     */
-    private estValeurDynamiqueDOM(valeur: t.Node, contexteNoeud: NoeudAvecContexte): boolean {
-        if (t.isStringLiteral(valeur) || t.isNumericLiteral(valeur) || t.isBooleanLiteral(valeur) || t.isNullLiteral(valeur)) {
-            return false;
-        }
-
         if (t.isIdentifier(valeur)) {
-            // Variable jamais réassignée et initialisée par un littéral : pas dynamique
             const liaison = contexteNoeud.chemin?.scope.getBinding(valeur.name);
             const declaration = liaison?.path.node;
-            return !(liaison?.constant && t.isVariableDeclarator(declaration) && t.isStringLiteral(declaration.init));
+            // const propre = DOMPurify.sanitize(x)
+            return !!liaison?.constant && t.isVariableDeclarator(declaration)
+                && t.isCallExpression(declaration.init) && this.valeurEstSure(declaration.init, contexteNoeud);
         }
-
-        if (t.isMemberExpression(valeur)) {
-            return true;
-        }
-
-        if (t.isTemplateLiteral(valeur)) {
-            return valeur.expressions.length > 0;
-        }
-
-        if (t.isBinaryExpression(valeur) && valeur.operator === '+') {
-            return true;
-        }
-
-        if (t.isCallExpression(valeur)) {
-            return true;
-        }
-
         return false;
-    }
-
-    private valeurEstSanitizee(valeur: t.Node, contexteNoeud: NoeudAvecContexte): boolean {
-        // Vérifier les appels de fonctions de sanitization
-        if (t.isCallExpression(valeur)) {
-    let nomFonction = '';
-    
-    if (t.isMemberExpression(valeur.callee)) {
-        nomFonction = this.obtenirNomCompletMembre(valeur.callee);
-    } else if (t.isIdentifier(valeur.callee)) {
-        nomFonction = valeur.callee.name;
-    } else {
-        nomFonction = this.obtenirNomMethode(valeur.callee);
-    }
-    
-    for (const sanitizer of this.sanitizersConnus) {
-        if (nomFonction.includes(sanitizer)) {
-            return true;
-        }
-    }
-}
-        
-        // Vérifier les wrappers de sanitization
-        if (t.isMemberExpression(valeur)) {
-            const nomComplet = this.obtenirNomCompletMembre(valeur);
-            if (nomComplet.includes('sanitized') ||
-                nomComplet.includes('escaped') ||
-                nomComplet.includes('encoded')) {
-                return true;
-            }
-        }
-
-        // Vérifier les identifiants dont le nom indique une valeur sanitisée
-        // (ex: const clean = DOMPurify.sanitize(...); el.innerHTML = clean;)
-        if (t.isIdentifier(valeur)) {
-            const nom = valeur.name.toLowerCase();
-            if (nom === 'clean' || nom === 'safe' || nom === 'sanitized' || nom === 'purified' ||
-                nom === 'escaped' || nom === 'encoded' || nom.includes('sanitiz') || nom.includes('purif')) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /**
-     * Vérifie si une concaténation contient du danger XSS
-     */
-    private concatenationContientDangerXSS(
-        expression: t.BinaryExpression,
-        contexteNoeud: NoeudAvecContexte,
-        contexteAnalyse: ContexteAnalyse
-    ): boolean {
-        const analyserCote = (cote: t.Node): boolean => {
-            return this.valeurEstDangereuseXSS(cote, contexteNoeud, contexteAnalyse, '');
-        };
-        
-        return analyserCote(expression.left) || analyserCote(expression.right);
-    }
-
-    /**
-     * Vérifie si une expression est dangereuse pour XSS
-     */
-    private expressionEstDangereuseXSS(
-        expression: t.Node,
-        contexteNoeud: NoeudAvecContexte,
-        contexteAnalyse: ContexteAnalyse
-    ): boolean {
-        return this.valeurEstDangereuseXSS(expression, contexteNoeud, contexteAnalyse, '');
     }
 
     /**
@@ -1003,38 +428,6 @@ export class RegleXSS implements RegleSecurite {
      */
     private contientEvenementInline(str: string): boolean {
         return /\bon\w+\s*=\s*["']/.test(str) || /\bon\w+\s*=\s*`/.test(str);
-    }
-
-    /**
-     * Vérifie si on est dans un contexte dangereux
-     */
-    private estDansContexteDangereux(contexteNoeud: NoeudAvecContexte): boolean {
-        // Vérifier les assignations à des propriétés dangereuses
-        for (const parent of contexteNoeud.parents) {
-            if (t.isAssignmentExpression(parent)) {
-                if (t.isMemberExpression(parent.left)) {
-                    const nomPropriete = this.obtenirNomPropriete(parent.left);
-                    if (nomPropriete && this.trouverProprieteDangereuse(nomPropriete)) {
-                        return true;
-                    }
-                }
-            }
-            
-            // Vérifier les appels de méthodes dangereuses
-            if (t.isCallExpression(parent)) {
-                const nomMethode = this.obtenirNomMethode(parent.callee);
-                if (this.estMethodeDangereuse(nomMethode)) {
-                    return true;
-                }
-            }
-            
-            // Vérifier les attributs JSX/HTML
-            if (t.isJSXAttribute(parent)) {
-                return true;
-            }
-        }
-        
-        return false;
     }
 
     /**
@@ -1068,33 +461,6 @@ export class RegleXSS implements RegleSecurite {
                 return true;
             }
         }
-        return false;
-    }
-
-    /**
-     * Vérifie si une prop de framework est sécurisée
-     */
-    private estPropFrameworkSecurisee(
-        framework: string,
-        nomPropriete: string,
-        contexteNoeud: NoeudAvecContexte
-    ): boolean {
-        if (framework === 'react') {
-            // React escape automatiquement le contenu des props
-            // Mais dangerouslySetInnerHTML est explicitement dangereux
-            return nomPropriete !== 'dangerouslySetInnerHTML';
-        }
-        
-        if (framework === 'vue') {
-            // Vue a v-html qui est dangereux, mais v-text est safe
-            return nomPropriete !== 'v-html' && nomPropriete !== 'innerHTML';
-        }
-        
-        if (framework === 'angular') {
-            // Angular a [innerHTML] qui est dangereux
-            return nomPropriete !== 'innerHTML';
-        }
-        
         return false;
     }
 
@@ -1154,13 +520,6 @@ export class RegleXSS implements RegleSecurite {
     }
 
     /**
-     * Vérifie si c'est une méthode dangereuse
-     */
-    private estMethodeDangereuse(nomMethode: string): boolean {
-        return this.methodesDangereuses.includes(nomMethode.toLowerCase());
-    }
-
-    /**
      * Vérifie si c'est un appel à document.xxx()
      */
     private estAppelDocument(callee: t.Node): boolean {
@@ -1180,7 +539,8 @@ export class RegleXSS implements RegleSecurite {
         contexteNoeud: NoeudAvecContexte,
         contexteAnalyse: ContexteAnalyse,
         message: string,
-        proprieteDangereuse: ProprieteDangereuse | null
+        proprieteDangereuse: ProprieteDangereuse | null,
+        severite: Severite = this.severiteParDefaut
     ): Vulnerabilite {
         const metadonneesOWASP: MetadonneesOWASP = {
             idOWASP: 'A03:2021',
@@ -1223,7 +583,7 @@ export class RegleXSS implements RegleSecurite {
             idRegle: this.id,
             nom: `${this.nom} (${type})`,
             categorie: this.categorie,
-            severite: this.severiteParDefaut,
+            severite,
             confidence: proprieteDangereuse?.risque === 'eleve' ? 90 : 75,
             fichier: contexteAnalyse.fichier,
             ligne: contexteNoeud.position.debut.ligne,

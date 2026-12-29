@@ -1,14 +1,15 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as babelParser from '@babel/parser';
-import traverse from '@babel/traverse';
+import traverse, { Binding, NodePath } from '@babel/traverse';
 import * as t from '@babel/types';
 import { NoeudAvecContexte } from './ParseurAST';
 
 /**
  * Étiquettes suivies dans une expression :
- *  - SRC : donnée utilisateur avérée
- *  - REQ : objet requête (seuls certains champs sont contrôlés par l'utilisateur)
+ *  - SRC : donnée utilisateur dont la structure est libre (corps JSON, query Express)
+ *  - TXT : donnée utilisateur forcément textuelle (params, en-têtes, String(x))
+ *  - REQ, PAGE, TRPC, MSG : objets dont seuls certains champs viennent de l'utilisateur
  *  - v0  : valeur du paramètre 0 ; r0 : champ utilisateur lu sur le paramètre 0 (r.query…)
  */
 type Etiquettes = Set<string>;
@@ -25,13 +26,36 @@ interface ModuleAnalyse {
 }
 
 const VIDE: Etiquettes = new Set();
+const REQUETE: Etiquettes = new Set(['REQ']);
+const TEXTE: Etiquettes = new Set(['TXT']);
+const STRUCTURE: Etiquettes = new Set(['SRC']);
+
 const NOMS_REQUETE = /^(req|request|ctx|event)$/i;
+/** Champs utilisateur de chaque objet étiqueté ; `texte` : la valeur ne peut pas être un objet */
+const CHAMPS: Record<string, { structure: RegExp; texte: RegExp }> = {
+    REQ: { structure: /^(body|query|queryStringParameters|json|formData|files?)$/, texte: /^(params|headers|cookies|searchParams|pathParameters|text|param|header)$/ },
+    PAGE: { structure: /^$/, texte: /^(params|searchParams)$/ },
+    TRPC: { structure: /^$/, texte: /^input$/ },
+    MSG: { structure: /^data$/, texte: /^$/ }
+};
 const CHAMPS_UTILISATEUR = /^(body|query|params|headers|cookies|searchParams|queryStringParameters|pathParameters|json|text|formData)$/;
-const CHAMPS_INTERMEDIAIRES = /^(request|nextUrl)$/;
-const SOURCES_GLOBALES = /^(window\.)?location\.(search|hash|href)$|^document\.cookie$/;
-const FONCTIONS_NEUTRES = /^(String|decodeURI|decodeURIComponent|JSON\.parse|JSON\.stringify|path\.(join|resolve|normalize))$/;
-const FONCTIONS_ASSAINISSANTES = /sani|escape|encode|valid|clean|^safe|nettoy|echapp/i;
-const TESTS_VALIDATION = /^(includes|has|test|startsWith|endsWith|indexOf|some|every|length)$/;
+const CHAMPS_INTERMEDIAIRES = /^(request|nextUrl|req)$/;
+const SOURCES_GLOBALES = /^((window|document)\.)?location(\.(search|hash|href))?$|^document\.(cookie|URL|documentURI|referrer)$|^window\.name$/;
+/** Fonctions des frameworks dont le résultat vient de la requête */
+const APPELS_SOURCES: Record<string, Etiquettes> = {
+    useSearchParams: TEXTE, useParams: TEXTE, headers: TEXTE, cookies: TEXTE, useRouter: REQUETE
+};
+const FONCTIONS_NEUTRES = /^(String|decodeURI|decodeURIComponent|JSON\.stringify|path\.(join|resolve|normalize)|util\.format|Buffer\.from|atob|use)$/;
+const CONSTRUCTEURS_NEUTRES = /^(URL|URLSearchParams|String|Buffer)$/;
+const FONCTIONS_ASSAINISSANTES = /sani|escape|encode|valid|clean|purif|^safe|nettoy|echapp/i;
+const METHODES_COLLECTION = /^(map|forEach|filter|flatMap|find|some|every)$/;
+const TYPES_REQUETE = /^(Request|NextRequest|NextApiRequest|FastifyRequest|IncomingMessage|APIGatewayProxyEvent(V2)?|GetServerSidePropsContext)$/;
+/** Décorateurs de paramètres NestJS */
+const DECORATEURS: Record<string, Etiquettes> = {
+    Body: STRUCTURE, Query: STRUCTURE, Args: STRUCTURE, MessageBody: STRUCTURE, Payload: STRUCTURE, UploadedFile: STRUCTURE,
+    Param: TEXTE, Headers: TEXTE, Cookies: TEXTE, Req: REQUETE, Request: REQUETE
+};
+const PROFONDEUR_MAX = 12;
 
 /**
  * Suit les données utilisateur à travers les appels de fonctions, y compris importées.
@@ -39,40 +63,258 @@ const TESTS_VALIDATION = /^(includes|has|test|startsWith|endsWith|indexOf|some|e
  */
 export class MoteurTaintInterFonctions {
     private modulesOuverts = new WeakMap<t.Node, ModuleAnalyse>();
+    private liaisons = new WeakMap<Binding, Etiquettes>();
     private modulesDisque = new Map<string, { version: number; module: ModuleAnalyse }>();
     private cacheRacineProjet = new Map<string, string>();
     private cacheTsconfig = new Map<string, { baseUrl?: string; paths: Record<string, string[]> }>();
     private cacheMonorepoPackages = new Map<string, Map<string, string>>();
 
     /**
-     * Vrai si l'expression est un appel à une fonction du projet qui renvoie
-     * une donnée contrôlée par l'utilisateur, ex. `getId(req)`.
+     * Vrai si l'expression porte une donnée contrôlée par l'utilisateur, d'après son origine
+     * réelle et jamais d'après le nom des variables.
+     * `structure` : ne retient que les données qui peuvent être des objets (NoSQL, fusion).
+     *
+     * shortcut: les paramètres ne sont suivis que depuis les appels du même fichier,
+     * à étendre quand un contrôleur et son service sont dans deux fichiers.
      */
-    appelRetourneEntree(expression: t.Node, contexteNoeud: NoeudAvecContexte): boolean {
-        const appel = this.deballer(expression);
-        if (!t.isCallExpression(appel) || !contexteNoeud.chemin) {
-            return false;
-        }
+    estEntreeUtilisateur(expression: t.Node, contexteNoeud: NoeudAvecContexte, { structure = false } = {}): boolean {
+        const { chemin } = contexteNoeud;
+        if (!chemin) { return false; }
+        const etiquettes = this.evaluer(expression, this.environnement(chemin, new Set()), this.moduleDe(chemin));
+        return etiquettes.has('SRC') || (!structure && etiquettes.has('TXT'));
+    }
 
-        const programme = contexteNoeud.chemin.scope.getProgramParent().block;
+    /** Vrai si l'expression ne dépend que de littéraux écrits dans le code ou de valeurs vérifiées avant l'usage */
+    estConstante(expression: t.Node, contexteNoeud: NoeudAvecContexte): boolean {
+        const vues = new Set<Binding>();
+        const constante = (noeud: t.Node, chemin: NodePath): boolean => {
+            const expr = this.deballer(noeud);
+            if (t.isTemplateLiteral(expr)) { return expr.expressions.every((e) => constante(e, chemin)); }
+            if (t.isLiteral(expr)) { return true; }
+            if (t.isBinaryExpression(expr)) { return constante(expr.left, chemin) && constante(expr.right, chemin); }
+            if (t.isConditionalExpression(expr)) { return constante(expr.consequent, chemin) && constante(expr.alternate, chemin); }
+            if (!t.isIdentifier(expr)) { return false; }
+            const liaison = chemin.scope.getBinding(expr.name);
+            const declaration = liaison?.path.node;
+            if (liaison && this.estVerifieAvant(liaison, chemin)) { return true; }
+            if (!liaison?.constant || vues.has(liaison) || !t.isVariableDeclarator(declaration)) { return false; }
+            vues.add(liaison);
+            return t.isIdentifier(declaration.id) && !!declaration.init && constante(declaration.init, liaison.path);
+        };
+        return !!contexteNoeud.chemin && constante(expression, contexteNoeud.chemin);
+    }
+
+    /**
+     * Vrai si l'utilisateur ne peut pas choisir le site visé :
+     * `https://api.x/${id}`, `${BASE}/${id}`, `/profil/${id}`, new URL(chemin fixe, base)
+     */
+    hoteEstFixe(expression: t.Node, contexteNoeud: NoeudAvecContexte): boolean {
+        const vues = new Set<Binding>();
+        const fixe = (noeud: t.Node, chemin: NodePath): boolean => {
+            const expr = this.deballer(noeud);
+            if (t.isIdentifier(expr)) {
+                const liaison = chemin.scope.getBinding(expr.name);
+                const declaration = liaison?.path.node;
+                if (!liaison?.constant || vues.has(liaison) || !t.isVariableDeclarator(declaration) || !t.isIdentifier(declaration.id)) { return false; }
+                vues.add(liaison);
+                return !!declaration.init && fixe(declaration.init, liaison.path);
+            }
+            if (t.isNewExpression(expr) && this.nomComplet(expr.callee) === 'URL' && expr.arguments[0]) {
+                return fixe(expr.arguments[0], chemin);
+            }
+            const env = this.environnement(chemin, new Set());
+            const module = this.moduleDe(chemin);
+            let debut = ''; // texte écrit avant la première donnée utilisateur, \0 = valeur du serveur
+            for (const morceau of this.morceaux(expr)) {
+                if (typeof morceau === 'string') { debut += morceau; continue; }
+                const etiquettes = this.evaluer(morceau, env, module);
+                if (etiquettes.has('SRC') || etiquettes.has('TXT')) { break; }
+                debut += '\0';
+            }
+            return /^(https?:\/\/[^/?#]+[/?#]|\0[/?#]|\/[^/\\])/i.test(debut);
+        };
+        return !!contexteNoeud.chemin && fixe(expression, contexteNoeud.chemin);
+    }
+
+    /** Découpe une chaîne construite en morceaux, dans l'ordre */
+    private morceaux(expr: t.Node): Array<string | t.Node> {
+        if (t.isStringLiteral(expr)) { return [expr.value]; }
+        if (t.isTemplateLiteral(expr)) {
+            return expr.quasis.flatMap((q, i) => [q.value.cooked ?? '', ...(expr.expressions[i] ? this.morceaux(expr.expressions[i]) : [])]);
+        }
+        if (t.isBinaryExpression(expr) && expr.operator === '+') { return [...this.morceaux(expr.left), ...this.morceaux(expr.right)]; }
+        return [expr];
+    }
+
+    /** Vrai si `const x = <nœud>` est suivi d'une vérification de x qui interrompt la fonction */
+    resultatEstVerifie(contexteNoeud: NoeudAvecContexte): boolean {
+        const declaration = contexteNoeud.chemin?.findParent((p) => p.isVariableDeclarator() || p.isStatement());
+        const nom = declaration?.isVariableDeclarator() && t.isIdentifier(declaration.node.id) ? declaration.node.id.name : '';
+        const liaison = nom && declaration?.scope.getBinding(nom);
+        return !!liaison && this.gardes(liaison).length > 0;
+    }
+
+    private moduleDe(chemin: NodePath): ModuleAnalyse {
+        const programme = chemin.scope.getProgramParent().block;
         let module = this.modulesOuverts.get(programme);
         if (!module) {
             module = this.indexerModule(programme as t.Program, path.dirname(programme.loc?.filename ?? ''));
             this.modulesOuverts.set(programme, module);
         }
+        return module;
+    }
 
-        const enCours = new Set<string>();
-        const environnement: Environnement = (nom) => {
-            const declaration = contexteNoeud.portee.get(nom);
-            if (!t.isVariableDeclarator(declaration) || !declaration.init || enCours.has(nom)) {
-                return NOMS_REQUETE.test(nom) ? new Set(['REQ']) : VIDE;
+    /** Résout les noms visibles depuis `chemin` vers les étiquettes de leur origine */
+    private environnement(chemin: NodePath, enCours: Set<Binding>): Environnement {
+        return (nom) => {
+            if (NOMS_REQUETE.test(nom)) { return REQUETE; }
+            const liaison = chemin.scope.getBinding(nom);
+            if (!liaison || enCours.has(liaison) || enCours.size > PROFONDEUR_MAX) { return VIDE; }
+
+            let etiquettes = this.liaisons.get(liaison);
+            if (!etiquettes) {
+                const racine = enCours.size === 0;
+                enCours.add(liaison);
+                etiquettes = this.evaluerLiaison(nom, liaison, enCours);
+                enCours.delete(liaison);
+                if (racine) { this.liaisons.set(liaison, etiquettes); } // un résultat calculé dans un cycle est partiel
             }
-            enCours.add(nom);
-            const etiquettes = this.lierMotif(declaration.id, this.evaluer(declaration.init, environnement, module)).get(nom);
-            enCours.delete(nom);
-            return etiquettes ?? VIDE;
+            return etiquettes.size > 0 && this.estVerifieAvant(liaison, chemin) ? VIDE : etiquettes;
         };
-        return this.evaluer(appel, environnement, module).has('SRC');
+    }
+
+    private evaluerLiaison(nom: string, liaison: Binding, enCours: Set<Binding>): Etiquettes {
+        const { path: origine } = liaison;
+        const module = this.moduleDe(origine);
+        const lire = (motif: t.Node, valeur: t.Node | null | undefined, depuis: NodePath): Etiquettes =>
+            this.lierMotif(motif, this.evaluer(valeur, this.environnement(depuis, enCours), module)).get(nom) ?? VIDE;
+
+        const resultat = new Set<string>();
+        if (liaison.kind === 'param') {
+            this.lierMotif(origine.node, this.origineParametre(origine, enCours, module)).get(nom)?.forEach((e) => resultat.add(e));
+        } else if (origine.isVariableDeclarator()) {
+            const boucle = origine.parentPath?.parent;
+            const valeur = t.isForOfStatement(boucle) || t.isForInStatement(boucle) ? boucle.right : origine.node.init;
+            lire(origine.node.id, valeur, origine).forEach((e) => resultat.add(e));
+        }
+        for (const affectation of liaison.constantViolations) {
+            if (affectation.isAssignmentExpression()) {
+                lire(affectation.node.left, affectation.node.right, affectation).forEach((e) => resultat.add(e));
+            }
+        }
+        return resultat;
+    }
+
+    /** Étiquettes reçues par un paramètre : conventions des frameworks, puis appels du même fichier */
+    private origineParametre(parametre: NodePath, enCours: Set<Binding>, module: ModuleAnalyse): Etiquettes {
+        const fonction = parametre.parentPath;
+        const rang = Number(parametre.key);
+        if (!fonction?.isFunction() || Number.isNaN(rang)) { return VIDE; }
+        const motif = t.isAssignmentPattern(parametre.node) ? parametre.node.left : parametre.node;
+
+        // NestJS : @Body() dto, @Param('id', ParseIntPipe) id
+        const decorateurs = (parametre.node as t.Identifier).decorators ?? [];
+        for (const { expression } of decorateurs) {
+            if (!t.isCallExpression(expression)) { continue; }
+            const convertie = expression.arguments.some((a) => /^Parse(Int|Float|Bool|UUID|Enum|Date)Pipe$/.test(this.nomComplet(t.isNewExpression(a) ? a.callee : a)));
+            const etiquettes = DECORATEURS[this.nomComplet(expression.callee)];
+            if (etiquettes) { return convertie ? VIDE : etiquettes; }
+        }
+
+        const annotation = (motif as t.Identifier).typeAnnotation;
+        const type = t.isTSTypeAnnotation(annotation) && t.isTSTypeReference(annotation.typeAnnotation)
+            ? this.nomComplet(annotation.typeAnnotation.typeName as t.Node).split('.').pop()! : '';
+        if (TYPES_REQUETE.test(type)) { return REQUETE; }
+
+        // Files de tâches (BullMQ) : job.data vient de l'appelant qui a créé la tâche
+        if (t.isIdentifier(motif, { name: 'job' })) { return new Set(['MSG']); }
+
+        const parent = fonction.parentPath;
+        const nomFonction = this.nomFonction(fonction);
+        if (rang === 0 && nomFonction === 'getServerSideProps') { return REQUETE; }
+
+        // ({ body }, res) => …
+        const suivant = fonction.node.params[1];
+        if (rang === 0 && t.isObjectPattern(motif) && t.isIdentifier(suivant) && /^(res|response|reply)$/.test(suivant.name)) { return REQUETE; }
+
+        // Next.js : fonctions serveur, pages et routes de l'App Router
+        const programme = fonction.scope.getProgramParent().block as t.Program;
+        const estServeur = (directives?: t.Directive[] | null): boolean => !!directives?.some((d) => d.value.value === 'use server');
+        const exportee = !!parent?.isExportNamedDeclaration() || !!parent?.parentPath?.parentPath?.isExportNamedDeclaration();
+        if (estServeur((fonction.node.body as t.BlockStatement).directives) || (exportee && estServeur(programme.directives))) { return STRUCTURE; }
+        if (rang === 0 && (parent?.isExportDefaultDeclaration() || nomFonction === 'generateMetadata')) { return new Set(['PAGE']); }
+        if (rang === 1 && exportee && /^(GET|POST|PUT|PATCH|DELETE)$/.test(nomFonction)) { return new Set(['PAGE']); }
+
+        // Fonction passée en argument : tRPC, sockets, postMessage, méthodes de tableau
+        if (parent?.isCallExpression() && fonction.listKey === 'arguments') {
+            const { callee } = parent.node;
+            const methode = t.isMemberExpression(callee) && t.isIdentifier(callee.property) ? callee.property.name : '';
+            const premier = parent.node.arguments[0];
+            if (rang === 0 && /^(query|mutation)$/.test(methode) && t.isObjectPattern(motif)) { return new Set(['TRPC']); }
+            if (/^(socket|ws)\.on$/.test(this.nomComplet(callee))) { return STRUCTURE; }
+            if (/(^|\.)addEventListener$/.test(this.nomComplet(callee)) && t.isStringLiteral(premier, { value: 'message' })) { return new Set(['MSG']); }
+            if (rang === 0 && METHODES_COLLECTION.test(methode) && t.isMemberExpression(callee)) {
+                return this.evaluer(callee.object, this.environnement(parent, enCours), module);
+            }
+        }
+
+        // GraphQL : { Query: { user: (parent, args) => … } }
+        const resolveurs = parent?.isObjectProperty() ? parent.parentPath?.parent : fonction.isObjectMethod() ? parent?.parent : null;
+        if (rang === 1 && t.isObjectProperty(resolveurs) && t.isIdentifier(resolveurs.key) && /^(Query|Mutation)$/.test(resolveurs.key.name)) { return STRUCTURE; }
+
+        const appels = nomFonction ? fonction.parentPath.scope.getBinding(nomFonction)?.referencePaths ?? [] : [];
+        return new Set(appels.flatMap((reference) => {
+            const appel = reference.parentPath;
+            return appel?.isCallExpression() && reference.key === 'callee'
+                ? [...this.evaluer(appel.node.arguments[rang], this.environnement(appel, enCours), module)] : [];
+        }));
+    }
+
+    private nomFonction(fonction: NodePath<t.Function>): string {
+        if (fonction.isFunctionDeclaration()) { return fonction.node.id?.name ?? ''; }
+        const declaration = fonction.parent;
+        return t.isVariableDeclarator(declaration) && t.isIdentifier(declaration.id) ? declaration.id.name : '';
+    }
+
+    /** `if (!LISTE.includes(x)) { return; }` avant l'usage, sur la donnée ou sur une valeur qui en est tirée */
+    private estVerifieAvant(liaison: Binding, usage: NodePath): boolean {
+        const position = usage.node.start ?? 0;
+        const verifie = (l: Binding): boolean => this.gardes(l).some((si) =>
+            this.interrompt(si.node.consequent) ? (si.node.end ?? 0) <= position
+                : usage.findParent((p) => p.key === 'consequent' && p.parentPath === si) !== null);
+        return verifie(liaison) || liaison.referencePaths.some((reference) => {
+            const derivee = reference.findParent((p) => p.isVariableDeclarator() || p.isStatement() || p.isFunction());
+            const nom = derivee?.isVariableDeclarator() && t.isIdentifier(derivee.node.id) ? derivee.node.id.name : '';
+            const autre = nom && derivee?.scope.getBinding(nom);
+            return !!autre && autre !== liaison && verifie(autre);
+        });
+    }
+
+    /** Les `if` dont la condition valide la variable */
+    private gardes(liaison: Binding): Array<NodePath<t.IfStatement>> {
+        const gardes: Array<NodePath<t.IfStatement>> = [];
+        for (const reference of liaison.referencePaths) {
+            const appel = reference.findParent((p) => p.isCallExpression() || p.isStatement());
+            if (!appel?.isCallExpression() || !this.estValidation(appel.node)) { continue; }
+            const si = appel.findParent((p) => p.isStatement());
+            if (si?.isIfStatement() && appel.findParent((p) => p.parentPath === si)?.key === 'test'
+                || (si?.isIfStatement() && appel.parentPath === si && appel.key === 'test')) {
+                gardes.push(si as NodePath<t.IfStatement>);
+            }
+        }
+        return gardes;
+    }
+
+    private interrompt(branche: t.Statement): boolean {
+        const derniere = t.isBlockStatement(branche) ? branche.body[branche.body.length - 1] : branche;
+        return t.isReturnStatement(derniere) || t.isThrowStatement(derniere) || t.isContinueStatement(derniere);
+    }
+
+    /** LISTE.includes(x), MOTIF.test(x), x.startsWith(BASE) ; mais pas x.includes('../'), contournable */
+    private estValidation(appel: t.CallExpression): boolean {
+        const methode = t.isMemberExpression(appel.callee) && t.isIdentifier(appel.callee.property) ? appel.callee.property.name : '';
+        if (/^(startsWith|has|test|some|every|hasOwn)$/.test(methode)) { return true; }
+        return /^(includes|indexOf)$/.test(methode) && !t.isStringLiteral(appel.arguments[0]);
     }
 
     /** Calcule les étiquettes portées par une expression */
@@ -83,9 +325,9 @@ export class MoteurTaintInterFonctions {
 
         if (!expr) { return VIDE; }
         if (t.isIdentifier(expr)) { return env(expr.name); }
-        if (t.isTemplateLiteral(expr)) { return union(expr.expressions); }
+        if (t.isTemplateLiteral(expr)) { return this.enTexte(union(expr.expressions)); }
         if (t.isLogicalExpression(expr)) { return union([expr.left, expr.right]); }
-        if (t.isBinaryExpression(expr)) { return expr.operator === '+' ? union([expr.left, expr.right]) : VIDE; }
+        if (t.isBinaryExpression(expr)) { return expr.operator === '+' ? this.enTexte(union([expr.left, expr.right])) : VIDE; }
         if (t.isArrayExpression(expr)) { return union(expr.elements); }
         if (t.isSpreadElement(expr)) { return union([expr.argument]); }
         if (t.isObjectExpression(expr)) {
@@ -93,24 +335,32 @@ export class MoteurTaintInterFonctions {
         }
         if (t.isConditionalExpression(expr)) {
             // `LISTE.includes(x) ? x : defaut` est une validation
-            const valide = t.isCallExpression(expr.test) && TESTS_VALIDATION.test(this.nomComplet(expr.test.callee).split('.').pop()!);
+            let valide = false;
+            t.traverseFast(expr.test, (n) => { valide ||= t.isCallExpression(n) && this.estValidation(n); });
             return valide ? VIDE : union([expr.consequent, expr.alternate]);
         }
         if (t.isMemberExpression(expr) || t.isOptionalMemberExpression(expr)) {
-            if (SOURCES_GLOBALES.test(this.nomComplet(expr))) { return new Set(['SRC']); }
+            if (SOURCES_GLOBALES.test(this.nomComplet(expr))) { return TEXTE; }
             const propriete = t.isIdentifier(expr.property) && !expr.computed ? expr.property.name
                 : t.isStringLiteral(expr.property) ? expr.property.value : '';
             return this.lirePropriete(this.evaluer(expr.object, env, module), propriete);
         }
         if (t.isCallExpression(expr) || t.isOptionalCallExpression(expr)) {
             const nom = this.nomComplet(expr.callee);
+            const methode = t.isMemberExpression(expr.callee) && t.isIdentifier(expr.callee.property) ? expr.callee.property.name : '';
+            if (nom in APPELS_SOURCES && !module.fonctions.has(nom)) { return APPELS_SOURCES[nom]; }
+            if (nom === 'JSON.parse') { return new Set([...union(expr.arguments)].map((e) => e === 'TXT' ? 'SRC' : e)); }
+            // Un schéma (zod, yup, joi) fixe la structure, pas le contenu des chaînes
+            if (/^(safeParse|parse|parseAsync|validateSync)$/.test(methode)) { return this.enTexte(union(expr.arguments)); }
+            // x.replace(/[^a-z0-9]/g, '') ne laisse passer que des caractères choisis
+            if (methode === 'replace' && t.isRegExpLiteral(expr.arguments[0]) && /\[\^/.test(expr.arguments[0].pattern)) { return VIDE; }
             if (FONCTIONS_ASSAINISSANTES.test(nom.split('.').pop()!) && !FONCTIONS_NEUTRES.test(nom)) { return VIDE; }
 
             const cible = this.trouverFonction(nom, module);
             if (cible) {
                 const resultat = new Set<string>();
                 for (const etiquette of this.resumer(cible.fonction, cible.module)) {
-                    if (etiquette === 'SRC') { resultat.add('SRC'); continue; }
+                    if (etiquette === 'SRC' || etiquette === 'TXT') { resultat.add(etiquette); continue; }
                     for (const recue of this.evaluer(expr.arguments[Number(etiquette.slice(1))], env, module)) {
                         if (etiquette.startsWith('v')) {
                             if (recue !== 'REQ') { resultat.add(recue); }
@@ -121,20 +371,26 @@ export class MoteurTaintInterFonctions {
                 }
                 return resultat;
             }
-            if (FONCTIONS_NEUTRES.test(nom)) { return union(expr.arguments); }
+            if (FONCTIONS_NEUTRES.test(nom)) { return this.enTexte(union(expr.arguments)); }
             // Méthode appelée sur une donnée suivie : req.query.x.trim(), searchParams.get()
             return t.isMemberExpression(expr.callee) || t.isOptionalMemberExpression(expr.callee) ? union([expr.callee]) : VIDE;
         }
+        if (t.isNewExpression(expr) && CONSTRUCTEURS_NEUTRES.test(this.nomComplet(expr.callee))) { return this.enTexte(union(expr.arguments)); }
         return VIDE;
     }
 
+    private enTexte(etiquettes: Etiquettes): Etiquettes {
+        return etiquettes.has('SRC') ? new Set([...etiquettes].map((e) => e === 'SRC' ? 'TXT' : e)) : etiquettes;
+    }
+
     private lirePropriete(objet: Etiquettes, propriete: string): Etiquettes {
-        if (TESTS_VALIDATION.test(propriete)) { return VIDE; }
+        if (/^(includes|has|test|startsWith|endsWith|indexOf|some|every|length)$/.test(propriete)) { return VIDE; }
         const resultat = new Set<string>();
         for (const etiquette of objet) {
-            if (etiquette === 'REQ') {
-                if (CHAMPS_UTILISATEUR.test(propriete)) { resultat.add('SRC'); }
-                else if (CHAMPS_INTERMEDIAIRES.test(propriete)) { resultat.add('REQ'); }
+            if (etiquette in CHAMPS) {
+                if (CHAMPS[etiquette].structure.test(propriete)) { resultat.add('SRC'); }
+                else if (CHAMPS[etiquette].texte.test(propriete)) { resultat.add('TXT'); }
+                else if (etiquette === 'REQ' && CHAMPS_INTERMEDIAIRES.test(propriete)) { resultat.add('REQ'); }
                 continue;
             }
             resultat.add(etiquette);
@@ -172,14 +428,14 @@ export class MoteurTaintInterFonctions {
 
         const locaux = new Map<string, Etiquettes>();
         fonction.params.forEach((param, i) => this.lierMotif(param, new Set([`v${i}`]), locaux));
-        const env: Environnement = (nom) => locaux.get(nom) ?? (NOMS_REQUETE.test(nom) ? new Set(['REQ']) : VIDE);
+        const env: Environnement = (nom) => locaux.get(nom) ?? (NOMS_REQUETE.test(nom) ? REQUETE : VIDE);
         const affecter = (motif: t.Node, valeur: t.Node): void => {
             for (const [nom, etiquettes] of this.lierMotif(motif, this.evaluer(valeur, env, module))) {
                 locaux.set(nom, new Set([...(locaux.get(nom) ?? []), ...etiquettes]));
             }
         };
         const renvoyer = (valeur?: t.Node | null): void => {
-            this.evaluer(valeur, env, module).forEach((e) => e !== 'REQ' && resume.add(e));
+            this.evaluer(valeur, env, module).forEach((e) => !(e in CHAMPS) && resume.add(e));
         };
 
         if (!t.isBlockStatement(fonction.body)) {
@@ -405,10 +661,12 @@ export class MoteurTaintInterFonctions {
     }
 
     private resoudreViaMonorepoPackages(dossierCourant: string, source: string): string | null {
-        const racineProjet = this.trouverRacineProjet(dossierCourant);
-        const packages = this.lirePackagesMonorepo(racineProjet);
-        if (packages.size === 0) {
-            return null;
+        // Le premier package.json rencontré est celui du sous-paquet : les workspaces sont déclarés au-dessus
+        let racine = this.trouverRacineProjet(dossierCourant);
+        let packages = this.lirePackagesMonorepo(racine);
+        while (packages.size === 0 && path.dirname(racine) !== racine) {
+            racine = path.dirname(racine);
+            packages = this.lirePackagesMonorepo(racine);
         }
 
         const segments = source.split('/');
@@ -571,3 +829,7 @@ export class MoteurTaintInterFonctions {
 }
 
 export const moteurTaintInterFonctions = new MoteurTaintInterFonctions();
+
+export const estEntreeUtilisateur = moteurTaintInterFonctions.estEntreeUtilisateur.bind(moteurTaintInterFonctions);
+export const hoteEstFixe = moteurTaintInterFonctions.hoteEstFixe.bind(moteurTaintInterFonctions);
+export const estConstante = moteurTaintInterFonctions.estConstante.bind(moteurTaintInterFonctions);

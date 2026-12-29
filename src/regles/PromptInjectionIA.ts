@@ -10,7 +10,7 @@ import {
     Vulnerabilite
 } from '../types/Vulnerabilite';
 import { NoeudAvecContexte } from '../analyseur/ParseurAST';
-import { moteurTaintInterFonctions } from '../analyseur/MoteurTaintInterFonctions';
+import { estEntreeUtilisateur } from '../analyseur/MoteurTaintInterFonctions';
 
 // ---------------------------------------------------------------------------
 // Types internes
@@ -54,6 +54,9 @@ interface PatternSDKIA {
 // ---------------------------------------------------------------------------
 // Règle principale
 // ---------------------------------------------------------------------------
+
+/** Fonctions du Vercel AI SDK, appelées sans objet */
+const METHODES_VERCEL = ['generateText', 'streamText', 'generateObject', 'streamObject'];
 
 /**
  * Règle de détection de l'injection de prompt et des vulnérabilités de
@@ -161,6 +164,11 @@ export class ReglePromptInjectionIA implements RegleSecurite {
             cvss: 7.2,
             description: 'chat.sendMessage() avec entrée utilisateur directe (Google Gemini)'
         },
+        // Vercel AI SDK
+        ...METHODES_VERCEL.map((methode): PatternSDKIA => ({
+            methode, type: 'openai_user_input_direct', severite: 'HAUTE', cvss: 7.5,
+            description: `${methode}() avec entrée utilisateur`
+        })),
         // Hugging Face Inference
         {
             methode: 'textGeneration',
@@ -215,67 +223,6 @@ export class ReglePromptInjectionIA implements RegleSecurite {
         }
     ];
 
-    /** Sources d'entrée utilisateur connues */
-    private readonly sourcesEntreeUtilisateur = [
-        // Express / Fastify / Koa
-        'req.body', 'req.query', 'req.params', 'req.headers',
-        'request.body', 'request.query', 'request.params',
-        'ctx.body', 'ctx.query', 'ctx.request.body',
-        // NestJS
-        'dto', 'body', 'query', 'param',
-        // Variables courantes
-        'userInput', 'user_input', 'userMessage', 'user_message',
-        'userPrompt', 'user_prompt', 'prompt', 'message',
-        'question', 'query', 'input', 'text', 'content',
-        'instructions', 'systemPrompt',
-        // WebSocket / Socket.io
-        'socket.data', 'msg', 'event.data'
-    ];
-
-    /** Patterns de noms de variables indiquant une entrée utilisateur */
-    private readonly patternsEntreeUtilisateur = [
-        /^req\./i,
-        /^request\./i,
-        /^ctx\./i,
-        /usermessage/i,
-        /userprompt/i,
-        /userinput/i,
-        /userquery/i,
-        /userquestion/i,
-        /fromuser/i,
-        /from_user/i,
-        /clientmessage/i,
-        /externalmessage/i,
-        /unvalidated/i,
-        /untrusted/i,
-        /rawprompt/i,
-        /rawmessage/i,
-        /^prompt$/i,
-        /^message$/i,
-        /^question$/i,
-        /^query$/i,
-        /^input$/i,
-        // Variables de formulaire courantes dans les routes IA (req.body destructuring)
-        /^(budget|preferences?|search|keyword|term|topic|instructions?|description|comment|review|feedback)$/i
-    ];
-
-    /** Noms de variables indiquant que la valeur est sécurisée */
-    private readonly patternsSecurises = [
-        /^sanitized/i,
-        /^validated/i,
-        /^safe/i,
-        /^clean/i,
-        /^filtered/i,
-        /^checked/i,
-        /^approved/i,
-        // Noms français générés par la correction Sentinel
-        /validee?$/i,      // entreeValidee, messageValidee
-        /valide$/i,        // messageValide
-        /sanitise/i,       // entreeSanitisee
-        /nettoye/i,        // messageNettoye
-        /entreeValidee/i,  // nom exact généré par la correction
-    ];
-
     /** Noms de paramètres IA contenant typiquement l'entrée utilisateur */
     private readonly parametresEntreeIA = [
         'content', 'message', 'prompt', 'input', 'query',
@@ -289,22 +236,16 @@ export class ReglePromptInjectionIA implements RegleSecurite {
     analyser(noeud: any, contexteNoeud: NoeudAvecContexte, contexteAnalyse: ContexteAnalyse): Vulnerabilite[] {
         const vulnerabilites: Vulnerabilite[] = [];
 
-        // Détection directe sur les nœuds TemplateLiteral et Identifier :
-        // AnalyseurPrincipal visite ces types séparément — c'est le seul moyen
-        // fiable de détecter content: message et content: `...\${var}...`
-        // sans dépendre du suivi de portée des variables déstructurées.
-        if (t.isTemplateLiteral(noeud) || t.isIdentifier(noeud)) {
-            const vuln = this.analyserContenuMessageDirect(noeud, contexteNoeud, contexteAnalyse);
-            if (vuln) {
-                return [vuln];
-            }
-            // Pattern 2 : données sensibles DB dans le prompt système
-            if (t.isTemplateLiteral(noeud)) {
-                const vulnSensible = this.analyserSystemPromptDonneesSensibles(
-                    noeud, contexteNoeud, contexteAnalyse
-                );
-                if (vulnSensible) { return [vulnSensible]; }
-            }
+        // Pattern 2 : données sensibles DB dans le prompt système
+        if (t.isTemplateLiteral(noeud)) {
+            const vulnSensible = this.analyserSystemPromptDonneesSensibles(noeud, contexteNoeud, contexteAnalyse);
+            return vulnSensible ? [vulnSensible] : [];
+        }
+
+        // new PromptTemplate({ template }) de LangChain
+        if (t.isNewExpression(noeud)) {
+            const vulnTemplate = this.analyserLangchainPromptTemplate(noeud, contexteNoeud, contexteAnalyse);
+            return vulnTemplate ? [vulnTemplate] : [];
         }
 
         // Pattern 4 : boucle agentique sans garde
@@ -320,10 +261,6 @@ export class ReglePromptInjectionIA implements RegleSecurite {
         }
 
         const appel = noeud as t.CallExpression;
-
-        // 1. Détecter les appels SDK IA avec entrée utilisateur directe
-        const vulnsSDK = this.analyserAppelsSDKIA(appel, contexteNoeud, contexteAnalyse);
-        vulnerabilites.push(...vulnsSDK);
 
         // 2. Détecter la contamination du prompt système
         const vulnSysteme = this.analyserContaminationSystemPrompt(appel, contexteNoeud, contexteAnalyse);
@@ -343,12 +280,6 @@ export class ReglePromptInjectionIA implements RegleSecurite {
             vulnerabilites.push(vulnTemplate);
         }
 
-        // 5. Détecter PromptTemplate LangChain avec template utilisateur
-        const vulnLangchainTemplate = this.analyserLangchainPromptTemplate(appel, contexteNoeud, contexteAnalyse);
-        if (vulnLangchainTemplate) {
-            vulnerabilites.push(vulnLangchainTemplate);
-        }
-
         // 6. Détecter OpenAI Function Calling avec outils privilégiés sans vérification
         const vulnToolCalling = this.analyserToolCallingPrivilege(appel, contexteNoeud, contexteAnalyse);
         if (vulnToolCalling) {
@@ -366,6 +297,9 @@ export class ReglePromptInjectionIA implements RegleSecurite {
         if (vulnRateLimit) {
             vulnerabilites.push(vulnRateLimit);
         }
+
+        // En dernier : les constats plus graves de la même ligne passent avant
+        vulnerabilites.push(...this.analyserAppelsSDKIA(appel, contexteNoeud, contexteAnalyse));
 
         // Dédupliquer : une seule vulnérabilité par ligne (évite les doublons SDK+système sur le même appel)
         const lignesVues = new Set<number>();
@@ -415,13 +349,17 @@ export class ReglePromptInjectionIA implements RegleSecurite {
             const argumentDangereux = this.trouverArgumentDangereux(appel.arguments, contexteNoeud, contexteAnalyse);
 
             if (argumentDangereux) {
+                const mele = this.melangeInstructions(argumentDangereux, contexteNoeud);
                 // Vérifier le contexte du callee pour confirmer que c'est bien un SDK IA
-                if (this.estAppelSDKIA(appel.callee, pattern)) {
+                if (this.estAppelSDKIA(appel.callee)) {
                     vulnerabilites.push(
                         this.creerVulnerabiliteInterne(
                             appel, pattern.type, contexteNoeud, contexteAnalyse,
-                            `${pattern.description} — données utilisateur passées sans validation ni cloisonnement`,
-                            pattern.severite, pattern.cvss
+                            mele
+                                ? `${pattern.description} — instructions et données utilisateur mêlées dans le même texte`
+                                : `${pattern.description} — normal pour un assistant ; limitez la longueur et n'accordez aucun droit à la réponse`,
+                            // Transmettre la question de l'utilisateur à un modèle est l'usage prévu
+                            mele ? 'HAUTE' : 'BASSE', mele ? 7.5 : 3.1
                         )
                     );
                     break; // Un seul signalement par appel
@@ -442,7 +380,7 @@ export class ReglePromptInjectionIA implements RegleSecurite {
         contexteAnalyse: ContexteAnalyse
     ): Vulnerabilite | null {
         const nomMethode = this.obtenirNomMethode(appel.callee);
-        const methodesIA = ['create', 'generateContent', 'sendMessage', 'call', 'invoke', 'run'];
+        const methodesIA = ['create', 'generateContent', 'getGenerativeModel', 'sendMessage', 'call', 'invoke', 'run', ...METHODES_VERCEL];
 
         if (!methodesIA.includes(nomMethode)) {
             return null;
@@ -465,8 +403,8 @@ export class ReglePromptInjectionIA implements RegleSecurite {
                     : '';
 
                 // Propriété 'system' directement (Anthropic)
-                if (nomProp === 'system') {
-                    if (this.valeurContientEntreeUtilisateur(propriete.value, contexteNoeud, contexteAnalyse)) {
+                if (/^(system|systemInstruction)$/.test(nomProp) || (nomProp === 'instructions' && this.estAppelSDKIA(appel.callee))) {
+                    if (estEntreeUtilisateur(propriete.value, contexteNoeud)) {
                         return this.creerVulnerabiliteInterne(
                             appel,
                             nomMethode === 'create' ? 'anthropic_system_contamination' : 'openai_system_prompt_contamination',
@@ -509,8 +447,6 @@ export class ReglePromptInjectionIA implements RegleSecurite {
             let role: string | null = null;
             let contentEstDangereux = false;
 
-            let contenuNode: t.Node | null = null;
-
             for (const prop of element.properties) {
                 if (!t.isObjectProperty(prop)) {
                     continue;
@@ -525,19 +461,11 @@ export class ReglePromptInjectionIA implements RegleSecurite {
                 }
 
                 if (nomProp === 'content') {
-                    contenuNode = prop.value;
-                    contentEstDangereux = this.valeurContientEntreeUtilisateur(prop.value, contexteNoeud, contexteAnalyse);
+                    contentEstDangereux = estEntreeUtilisateur(prop.value, contexteNoeud);
                 }
             }
 
-            // Vérifications supplémentaires pour role:'user' — plus agressives que
-            // valeurContientEntreeUtilisateur car la portée peut ne pas tracer les
-            // variables déstructurées (const { message } = req.body).
-            if (role === 'user' && !contentEstDangereux && contenuNode) {
-                contentEstDangereux = this.contenuUserEstDangereux(contenuNode, contexteNoeud, contexteAnalyse);
-            }
-
-            if (role === 'system' && contentEstDangereux) {
+            if ((role === 'system' || role === 'developer') && contentEstDangereux) {
                 return this.creerVulnerabiliteInterne(
                     appel, 'openai_system_prompt_contamination', contexteNoeud, contexteAnalyse,
                     'Message { role: "system" } avec contenu contrôlé par l\'utilisateur — ' +
@@ -547,15 +475,6 @@ export class ReglePromptInjectionIA implements RegleSecurite {
                 );
             }
 
-            // Même les messages role:'user' directs sont signalés si non validés
-            if (role === 'user' && contentEstDangereux) {
-                const messageVuln = this.construireMessageUserVuln(contenuNode);
-                return this.creerVulnerabiliteInterne(
-                    appel, 'openai_user_input_direct', contexteNoeud, contexteAnalyse,
-                    messageVuln,
-                    'HAUTE', 7.5
-                );
-            }
         }
 
         return null;
@@ -578,7 +497,7 @@ export class ReglePromptInjectionIA implements RegleSecurite {
         }
 
         // Vérifier que l'appelant est un SDK IA, pas une méthode générique
-        if (!this.estAppelSDKIA(appel.callee, this.patternsSDK[0])) {
+        if (!this.estAppelSDKIA(appel.callee)) {
             return null;
         }
 
@@ -615,7 +534,7 @@ export class ReglePromptInjectionIA implements RegleSecurite {
         }
 
         // Vérifier que l'appelant est un SDK IA, pas une méthode générique (db.create, fs.run, etc.)
-        if (!this.estAppelSDKIA(appel.callee, this.patternsSDK[0])) {
+        if (!this.estAppelSDKIA(appel.callee)) {
             return null;
         }
 
@@ -623,7 +542,7 @@ export class ReglePromptInjectionIA implements RegleSecurite {
             // Template literal avec interpolation directe d'entrée utilisateur dans le prompt
             if (t.isTemplateLiteral(arg)) {
                 const expDangereuses = arg.expressions.filter(expr =>
-                    this.valeurContientEntreeUtilisateur(expr, contexteNoeud, contexteAnalyse)
+                    estEntreeUtilisateur(expr, contexteNoeud)
                 );
                 if (expDangereuses.length > 0) {
                     // Vérifier si le template contient du texte "système" (instructions)
@@ -648,7 +567,7 @@ export class ReglePromptInjectionIA implements RegleSecurite {
 
             // Concaténation binaire (opérateur +)
             if (t.isBinaryExpression(arg) && arg.operator === '+') {
-                if (this.concatenationContientEntreeUtilisateur(arg, contexteNoeud, contexteAnalyse)) {
+                if (estEntreeUtilisateur(arg, contexteNoeud)) {
                     return this.creerVulnerabiliteInterne(
                         appel, 'template_concatenation', contexteNoeud, contexteAnalyse,
                         'Construction du prompt par concaténation de chaînes avec des données utilisateur — ' +
@@ -668,15 +587,10 @@ export class ReglePromptInjectionIA implements RegleSecurite {
      * l'utilisateur contrôle le template de prompt lui-même.
      */
     private analyserLangchainPromptTemplate(
-        appel: t.CallExpression,
+        newExpr: t.NewExpression,
         contexteNoeud: NoeudAvecContexte,
         contexteAnalyse: ContexteAnalyse
     ): Vulnerabilite | null {
-        // Détecter new PromptTemplate({...})
-        if (!t.isNewExpression(appel as any)) {
-            return null;
-        }
-        const newExpr = appel as unknown as t.NewExpression;
         const nomClasse = t.isIdentifier(newExpr.callee) ? newExpr.callee.name : '';
 
         const classesTemplate = ['PromptTemplate', 'ChatPromptTemplate', 'FewShotPromptTemplate', 'SystemMessagePromptTemplate'];
@@ -694,9 +608,9 @@ export class ReglePromptInjectionIA implements RegleSecurite {
                 }
                 const nomProp = t.isIdentifier(prop.key) ? prop.key.name : '';
                 if (nomProp === 'template' || nomProp === 'template_format') {
-                    if (this.valeurContientEntreeUtilisateur(prop.value, contexteNoeud, contexteAnalyse)) {
+                    if (estEntreeUtilisateur(prop.value, contexteNoeud)) {
                         return this.creerVulnerabiliteInterne(
-                            appel, 'langchain_template_utilisateur', contexteNoeud, contexteAnalyse,
+                            newExpr, 'langchain_template_utilisateur', contexteNoeud, contexteAnalyse,
                             `new ${nomClasse}({ template: userInput }) — l\'utilisateur contrôle le ` +
                             'template de prompt LangChain lui-même, ce qui lui permet de redéfinir ' +
                             'intégralement le comportement de la chaîne LLM',
@@ -753,7 +667,7 @@ export class ReglePromptInjectionIA implements RegleSecurite {
                 }
                 if (nomProp === 'messages') {
                     // L'entrée utilisateur est passée dans messages
-                    aMessagesAvecEntree = this.valeurContientEntreeUtilisateur(prop.value, contexteNoeud, contexteAnalyse);
+                    aMessagesAvecEntree = estEntreeUtilisateur(prop.value, contexteNoeud);
                 }
             }
         }
@@ -888,6 +802,8 @@ export class ReglePromptInjectionIA implements RegleSecurite {
         const nomComplet = this.obtenirNomComplet(appel.callee);
         if (!/^(router|app)\.(post|get|put|patch)$/i.test(nomComplet)) { return null; }
 
+        if (!/openai|anthropic|generative-?ai|langchain|llamaindex|generateText|streamText/i.test(contexteAnalyse.contenu)) { return null; }
+
         // Premier arg : chemin de route IA
         const premierArg = appel.arguments[0];
         if (!t.isStringLiteral(premierArg)) { return null; }
@@ -984,7 +900,9 @@ export class ReglePromptInjectionIA implements RegleSecurite {
     /**
      * Vérifie si l'appelant est cohérent avec un SDK IA connu
      */
-    private estAppelSDKIA(callee: t.Node, _pattern: PatternSDKIA): boolean {
+    private estAppelSDKIA(callee: t.Node): boolean {
+        // Vercel AI SDK : generateText({ … })
+        if (t.isIdentifier(callee)) { return METHODES_VERCEL.includes(callee.name); }
         if (!t.isMemberExpression(callee)) {
             return false;
         }
@@ -1044,7 +962,7 @@ export class ReglePromptInjectionIA implements RegleSecurite {
         contexteAnalyse: ContexteAnalyse
     ): t.Node | null {
         for (const arg of args) {
-            if (this.valeurContientEntreeUtilisateur(arg, contexteNoeud, contexteAnalyse)) {
+            if (estEntreeUtilisateur(arg, contexteNoeud)) {
                 return arg;
             }
             // Inspecter les objets à la recherche de propriétés dangereuses
@@ -1057,14 +975,14 @@ export class ReglePromptInjectionIA implements RegleSecurite {
                         : t.isStringLiteral(prop.key) ? prop.key.value
                         : '';
                     if (this.parametresEntreeIA.includes(nomProp)) {
-                        if (this.valeurContientEntreeUtilisateur(prop.value, contexteNoeud, contexteAnalyse)) {
+                        if (estEntreeUtilisateur(prop.value, contexteNoeud)) {
                             return prop.value;
                         }
                     }
                     // Inspecter les tableaux imbriqués (messages: [...])
                     if (nomProp === 'messages' && t.isArrayExpression(prop.value)) {
                         for (const el of prop.value.elements) {
-                            if (el && this.valeurContientEntreeUtilisateur(el, contexteNoeud, contexteAnalyse)) {
+                            if (el && estEntreeUtilisateur(el, contexteNoeud)) {
                                 return el;
                             }
                         }
@@ -1075,129 +993,19 @@ export class ReglePromptInjectionIA implements RegleSecurite {
         return null;
     }
 
-    /**
-     * Vérifie si une valeur AST contient de l'entrée utilisateur
-     */
-    private valeurContientEntreeUtilisateur(
-        valeur: t.Node,
-        contexteNoeud: NoeudAvecContexte,
-        contexteAnalyse: ContexteAnalyse
-    ): boolean {
-        // Appel à une fonction du projet qui renvoie une entrée utilisateur : getId(req)
-        if (moteurTaintInterFonctions.appelRetourneEntree(valeur, contexteNoeud)) {
-            return true;
-        }
-
-        if (t.isIdentifier(valeur)) {
-            return this.estVariableDangereuse(valeur.name, contexteNoeud, contexteAnalyse);
-        }
-
-        if (t.isMemberExpression(valeur)) {
-            return this.estVariableDangereuse(this.obtenirNomComplet(valeur), contexteNoeud, contexteAnalyse);
-        }
-
-        // user?.balance, user?.email, etc. — accès optionnel à des données potentiellement sensibles
-        if (t.isOptionalMemberExpression(valeur)) {
-            const nomComplet = this.obtenirNomComplet(valeur as unknown as t.MemberExpression);
-            return this.estVariableDangereuse(nomComplet, contexteNoeud, contexteAnalyse)
-                || this.estChampSensibleDansPromptSysteme(nomComplet);
-        }
-
-        if (t.isTemplateLiteral(valeur)) {
-            return valeur.expressions.some(expr =>
-                this.valeurContientEntreeUtilisateur(expr, contexteNoeud, contexteAnalyse)
-            );
-        }
-
-        if (t.isBinaryExpression(valeur) && valeur.operator === '+') {
-            return this.concatenationContientEntreeUtilisateur(valeur, contexteNoeud, contexteAnalyse);
-        }
-
-        if (t.isCallExpression(valeur)) {
-            const nomMethode = this.obtenirNomMethode(valeur.callee);
-            // join(), toString(), etc. sur des données utilisateur
-            const patternsTransformants = ['join', 'toString', 'trim', 'toLowerCase', 'toUpperCase', 'slice', 'substring'];
-            if (patternsTransformants.includes(nomMethode)) {
-                if (t.isMemberExpression(valeur.callee)) {
-                    return this.valeurContientEntreeUtilisateur(valeur.callee.object, contexteNoeud, contexteAnalyse);
-                }
+    /** Vrai si un même texte contient des instructions pour le modèle et la donnée utilisateur */
+    private melangeInstructions(noeud: t.Node, contexteNoeud: NoeudAvecContexte): boolean {
+        const declaration = t.isIdentifier(noeud) ? contexteNoeud.chemin?.scope.getBinding(noeud.name)?.path.node : null;
+        const source = t.isVariableDeclarator(declaration) && declaration.init ? declaration.init : noeud;
+        let mele = false;
+        t.traverseFast(source, (n) => {
+            if (t.isTemplateLiteral(n) && n.expressions.length > 0) {
+                mele ||= this.texteContientInstructionSysteme(n.quasis.map(q => q.value.raw).join(' '));
+            } else if (t.isBinaryExpression(n) && t.isStringLiteral(n.left)) {
+                mele ||= this.texteContientInstructionSysteme(n.left.value);
             }
-            // Vérifier les arguments de la fonction
-            return valeur.arguments.some(arg =>
-                this.valeurContientEntreeUtilisateur(arg, contexteNoeud, contexteAnalyse)
-            );
-        }
-
-        if (t.isObjectExpression(valeur)) {
-            return valeur.properties.some(prop => {
-                if (t.isObjectProperty(prop)) {
-                    return this.valeurContientEntreeUtilisateur(prop.value, contexteNoeud, contexteAnalyse);
-                }
-                return false;
-            });
-        }
-
-        if (t.isArrayExpression(valeur)) {
-            return valeur.elements.some(el =>
-                el ? this.valeurContientEntreeUtilisateur(el, contexteNoeud, contexteAnalyse) : false
-            );
-        }
-
-        return false;
-    }
-
-    /**
-     * Détermine si un nom de variable est une source d'entrée utilisateur
-     */
-    private estVariableDangereuse(
-        nomVariable: string,
-        contexteNoeud: NoeudAvecContexte,
-        contexteAnalyse: ContexteAnalyse
-    ): boolean {
-        const nomMin = nomVariable.toLowerCase();
-
-        // Noms sécurisés — ne pas signaler
-        for (const pattern of this.patternsSecurises) {
-            if (pattern.test(nomMin)) {
-                return false;
-            }
-        }
-
-        // Sources directes
-        for (const source of this.sourcesEntreeUtilisateur) {
-            if (nomMin.startsWith(source.toLowerCase()) || nomMin === source.toLowerCase()) {
-                return true;
-            }
-        }
-
-        // Patterns de noms dangereux
-        for (const pattern of this.patternsEntreeUtilisateur) {
-            if (pattern.test(nomVariable)) {
-                return true;
-            }
-        }
-
-        // Analyse de portée
-        const declaration = contexteNoeud.portee.get(nomVariable);
-        if (declaration && t.isVariableDeclarator(declaration) && declaration.init) {
-            const init = declaration.init;
-
-            // Source ORM (prisma.*.findMany/findUnique/findFirst) → données serveur, non contrôlables
-            // par l'utilisateur directement. Ex: orders = await prisma.order.findMany({where:{userId}})
-            const estSourceORM = (noeud: t.Node): boolean => {
-                if (t.isAwaitExpression(noeud)) { return estSourceORM(noeud.argument); }
-                if (t.isCallExpression(noeud)) {
-                    const nom = this.obtenirNomComplet(noeud.callee).toLowerCase();
-                    return /^prisma\.|^(mongoose|db|sequelize|knex)\./i.test(nom);
-                }
-                return false;
-            };
-            if (estSourceORM(init)) { return false; }
-
-            return this.valeurContientEntreeUtilisateur(init, contexteNoeud, contexteAnalyse);
-        }
-
-        return false;
+        });
+        return mele;
     }
 
     /**
@@ -1214,8 +1022,7 @@ export class ReglePromptInjectionIA implements RegleSecurite {
         if (t.isCallExpression(noeud)) {
             const nomMethode = this.obtenirNomMethode(noeud.callee).toLowerCase();
             const nomComplet = this.obtenirNomComplet(noeud.callee).toLowerCase();
-            const sourcesExternes = ['fetch', 'readfile', 'readfilesync', 'get', 'post', 'request', 'axios'];
-            return sourcesExternes.some(s => nomMethode === s || nomComplet.includes(s));
+            return /^(fetch|readfile|readfilesync)$/.test(nomMethode) || /^axios\b/.test(nomComplet);
         }
 
         if (t.isAwaitExpression(noeud)) {
@@ -1244,155 +1051,6 @@ export class ReglePromptInjectionIA implements RegleSecurite {
             /\bforget\b/i, /\bpretend\b/i, /\bfais semblant\b/i
         ];
         return marqueurs.some(m => m.test(texte));
-    }
-
-    /**
-     * Détection directe sur les nœuds TemplateLiteral et Identifier.
-     *
-     * AnalyseurPrincipal visite chaque type de nœud séparément. Quand le nœud
-     * visité est la VALEUR d'une propriété `content:` dans un message role:'user'
-     * d'un appel SDK IA, on crée une vulnérabilité directement — sans passer par
-     * l'analyse du CallExpression parent qui peut manquer les variables déstructurées.
-     */
-    private analyserContenuMessageDirect(
-        noeud: t.TemplateLiteral | t.Identifier,
-        contexteNoeud: NoeudAvecContexte,
-        contexteAnalyse: ContexteAnalyse
-    ): Vulnerabilite | null {
-        const lignes = contexteAnalyse.contenu.split('\n');
-        const ligneCourante = lignes[contexteNoeud.position.debut.ligne - 1] ?? '';
-
-        // Le nœud doit être sur une ligne contenant "content:"
-        if (!/\bcontent\s*:\s*/.test(ligneCourante)) { return null; }
-
-        // Identifiant : vérifier que le nom est une variable de formulaire courante
-        if (t.isIdentifier(noeud)) {
-            const dangereux =
-                /^(message|msg|text|prompt|question|query|input|preferences?|budget|keyword|search|term|instructions?|description|comment|feedback|content)$/i
-                    .test(noeud.name)
-                || this.estVariableDangereuse(noeud.name, contexteNoeud, contexteAnalyse);
-            if (!dangereux) { return null; }
-        }
-
-        // Template literal : doit avoir au moins une expression interpolée
-        if (t.isTemplateLiteral(noeud) && noeud.expressions.length === 0) { return null; }
-
-        // Si TOUTES les expressions sont des variables sécurisées (safe*, sanitized*, validated*,
-        // entreeValidee) → le content a déjà été nettoyé, ne pas signaler de vulnérabilité
-        if (t.isTemplateLiteral(noeud)) {
-            const toutesSecurisees = noeud.expressions.every(e =>
-                t.isIdentifier(e) && this.patternsSecurises.some(p => p.test(e.name))
-            );
-            if (toutesSecurisees) { return null; }
-        }
-
-        // Vérifier la fenêtre de contexte : appel SDK IA + role:'user' à proximité
-        const debutFenetre = Math.max(0, contexteNoeud.position.debut.ligne - 15);
-        const finFenetre   = Math.min(lignes.length, contexteNoeud.position.debut.ligne + 3);
-        const fenetreSource = lignes.slice(debutFenetre, finFenetre).join('\n');
-
-        const estDansAppelIA = /completions\.create|messages\.create|generateContent|\.invoke\s*\(|\.call\s*\(/i
-            .test(fenetreSource);
-        const estRoleUser = /role\s*:\s*['"]user['"]/i.test(fenetreSource);
-
-        if (!estDansAppelIA || !estRoleUser) { return null; }
-
-        // Construire le message de vulnérabilité
-        let message: string;
-        if (t.isTemplateLiteral(noeud)) {
-            const vars = noeud.expressions
-                .filter((e): e is t.Identifier => t.isIdentifier(e))
-                .map(e => e.name)
-                .join(', ');
-            message = `Message { role: "user" } avec interpolation directe (${vars || 'variable'}) — injection de prompt possible`;
-        } else {
-            message = `Message { role: "user" } avec la variable "${noeud.name}" non validée — injection de prompt possible`;
-        }
-
-        return this.creerVulnerabiliteInterne(
-            noeud, 'openai_user_input_direct', contexteNoeud, contexteAnalyse,
-            message, 'HAUTE', 7.5
-        );
-    }
-
-    /**
-     * Détection explicite et robuste pour role:'user' content.
-     * Contourne les limitations du suivi de portée pour les déstructurations
-     * (const { message } = req.body, const { preferences, budget } = req.body).
-     *
-     * Règles :
-     *  - TemplateLiteral avec AU MOINS une expression → toujours suspect
-     *  - Identifier dont le nom correspond aux variables de formulaire courants
-     */
-    private contenuUserEstDangereux(
-        contenuNode: t.Node,
-        contexteNoeud: NoeudAvecContexte,
-        contexteAnalyse: ContexteAnalyse
-    ): boolean {
-        // Template literal avec des interpolations — sauf si toutes les variables sont sécurisées
-        if (t.isTemplateLiteral(contenuNode) && contenuNode.expressions.length > 0) {
-            const toutesSecurisees = contenuNode.expressions.every(e =>
-                t.isIdentifier(e) && this.patternsSecurises.some(p => p.test(e.name))
-            );
-            if (toutesSecurisees) { return false; }
-            return true;
-        }
-
-        // Identifiant direct : vérifier nom + portée + patterns étendus
-        if (t.isIdentifier(contenuNode)) {
-            const nom = contenuNode.name;
-            // Variables de formulaire courantes dans les routes IA
-            const patternFormulaireIA = /^(message|msg|text|prompt|question|query|input|preferences?|budget|keyword|search|term|instructions?|description|comment|feedback|content)$/i;
-            if (patternFormulaireIA.test(nom)) {
-                return true;
-            }
-            // Fallback : vérification via portée
-            return this.estVariableDangereuse(nom, contexteNoeud, contexteAnalyse);
-        }
-
-        return false;
-    }
-
-    /** Construit un message de vulnérabilité précis selon le type de contenu détecté */
-    private construireMessageUserVuln(contenuNode: t.Node | null): string {
-        if (contenuNode && t.isTemplateLiteral(contenuNode) && contenuNode.expressions.length > 0) {
-            const vars = contenuNode.expressions
-                .filter(e => t.isIdentifier(e))
-                .map(e => (e as t.Identifier).name)
-                .join(', ');
-            return vars
-                ? `Message { role: "user" } avec interpolation directe de variables (${vars}) — ` +
-                  'un attaquant peut injecter des instructions via ces variables non validées'
-                : 'Message { role: "user" } avec template literal non validé dans le contenu';
-        }
-        if (contenuNode && t.isIdentifier(contenuNode)) {
-            return `Message { role: "user" } avec la variable "${contenuNode.name}" injectée directement ` +
-                   'sans validation ni filtrage — injection de prompt possible';
-        }
-        return 'Message { role: "user" } avec entrée utilisateur directe, sans validation — ' +
-               'un attaquant peut injecter des instructions pour contourner les garde-fous du modèle';
-    }
-
-    /**
-     * Détecte les champs financiers/personnels qui ne doivent pas apparaître
-     * dans un prompt système IA (ex : user?.balance, account.salary)
-     */
-    private estChampSensibleDansPromptSysteme(nomComplet: string): boolean {
-        return /\.(balance|salary|credit|ssn|iban|cardNumber|password|secret|token|apiKey)\b/i.test(nomComplet);
-    }
-
-    private concatenationContientEntreeUtilisateur(
-        expr: t.BinaryExpression,
-        contexteNoeud: NoeudAvecContexte,
-        contexteAnalyse: ContexteAnalyse
-    ): boolean {
-        const verifierCote = (noeud: t.Node): boolean => {
-            if (t.isBinaryExpression(noeud) && noeud.operator === '+') {
-                return this.concatenationContientEntreeUtilisateur(noeud, contexteNoeud, contexteAnalyse);
-            }
-            return this.valeurContientEntreeUtilisateur(noeud, contexteNoeud, contexteAnalyse);
-        };
-        return verifierCote(expr.left) || verifierCote(expr.right);
     }
 
     // -----------------------------------------------------------------------

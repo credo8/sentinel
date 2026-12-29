@@ -11,7 +11,7 @@ import {
     RessourceApprentissage 
 } from '../types/Vulnerabilite';
 import { NoeudAvecContexte } from '../analyseur/ParseurAST';
-import { moteurTaintInterFonctions } from '../analyseur/MoteurTaintInterFonctions';
+import { estConstante, estEntreeUtilisateur } from '../analyseur/MoteurTaintInterFonctions';
 import { ContexteAnalyse } from '../types/Vulnerabilite';
 
 /**
@@ -60,13 +60,6 @@ export class RegleInjectionSQL implements RegleSecurite {
         '$executeRaw'
     ];
 
-    // Objets HTTP/Express — leurs méthodes (get, post…) ne sont pas des DB calls
-    private objetsSinksHTTP = new Set([
-        'axios', 'http', 'https', 'got', 'request', 'superagent',
-        'router', 'app', 'express', 'res', 'response', 'fetch',
-        'needle', 'urllib', 'dns'
-    ]);
-
     private methodesRawDangereuses = [
         'literal'
     ];
@@ -86,22 +79,6 @@ export class RegleInjectionSQL implements RegleSecurite {
         'FROM', 'INTO', 'VALUES', 'SET', 'TABLE', 'DATABASE', 'INDEX'
     ];
 
-    // Sources d'entrée utilisateur courantes
-    private sourcesEntreeUtilisateur = [
-        'req.params',
-        'req.query',
-        'req.body',
-        'req.headers',
-        'req.cookies',
-        'req.session',
-        'localStorage',
-        'sessionStorage',
-        'document.cookie',
-        'window.location',
-        'URLSearchParams',
-        'FormData'
-    ];
-
     /**
      * Analyse un nœud AST pour détecter les injections SQL
      */
@@ -118,7 +95,8 @@ export class RegleInjectionSQL implements RegleSecurite {
 
         // Détecter les template literals avec concaténation SQL
         // Ignorer si le template est imbriqué dans un appel DB (déjà géré par analyserAppelBaseDonnees)
-        if (t.isTemplateLiteral(noeud) && !this.estImbriqueDansAppelDB(contexteNoeud)) {
+        // sql`… ${x}` : la fonction devant le template paramètre les valeurs
+        if (t.isTemplateLiteral(noeud) && !t.isTaggedTemplateExpression(contexteNoeud.parents[0]) && !this.estImbriqueDansAppelDB(contexteNoeud)) {
             const templateVulnerable = this.analyserTemplateLiteral(noeud, contexteNoeud, contexteAnalyse);
             if (templateVulnerable) {
                 vulnerabilites.push(templateVulnerable);
@@ -149,13 +127,6 @@ export class RegleInjectionSQL implements RegleSecurite {
         return false;
     }
 
-    /** Retourne true si l'appelant est un client HTTP (axios, router…) — pas un sink SQL */
-    private estAppelHTTPClient(nomMethode: string): boolean {
-        const parties = nomMethode.split('.');
-        if (parties.length < 2) { return false; }
-        return this.objetsSinksHTTP.has(parties[0].toLowerCase());
-    }
-
     /**
      * Analyse un appel de méthode de base de données
      */
@@ -170,79 +141,43 @@ export class RegleInjectionSQL implements RegleSecurite {
             return null;
         }
 
-        // Exclure les clients HTTP (axios.get, router.get, app.post…)
-        if (this.estAppelHTTPClient(nomMethode)) {
-            return null;
-        }
+        // query({ text, values }) : seul le texte SQL compte, les valeurs sont paramétrées
+        const argument = appel.arguments[0];
+        const requete = t.isObjectExpression(argument)
+            ? argument.properties.find((p): p is t.ObjectProperty =>
+                t.isObjectProperty(p) && t.isIdentifier(p.key) && /^(text|sql)$/.test(p.key.name))?.value
+            : argument;
+        if (!requete) { return null; }
 
         if (this.estMethodeRawDangereuse(nomMethode)) {
-            return this.creerVulnerabiliteInjectionSQL(
-                appel,
-                'raw_unsafe_method',
-                contexteNoeud,
-                contexteAnalyse,
-                `Utilisation de ${nomMethode} avec risque d'injection SQL`
+            return estConstante(requete, contexteNoeud) ? null : this.creerVulnerabiliteInjectionSQL(
+                appel, 'raw_unsafe_method', contexteNoeud, contexteAnalyse,
+                `${nomMethode}() insère une valeur construite à l'exécution dans la requête SQL`
             );
         }
 
-        if (appel.arguments.length === 0) {
-            return null;
-        }
+        // map.get(id), commande.execute(dto) : ces noms ne désignent une base que si l'argument est du SQL
+        if (!/quer|raw/i.test(nomMethode) && !this.contientSQL(requete, contexteNoeud)) { return null; }
+        if (!estEntreeUtilisateur(requete, contexteNoeud)) { return null; }
 
-        const premierArgument = appel.arguments[0];
-        
-        // Vérifier les template literals
-        if (t.isTemplateLiteral(premierArgument)) {
-            if (this.templateContientExpressionsDangereuses(premierArgument, contexteNoeud)) {
-                return this.creerVulnerabiliteInjectionSQL(
-                    appel,
-                    'template_literal',
-                    contexteNoeud,
-                    contexteAnalyse,
-                    'Donnée utilisateur insérée dans une requête SQL par un template literal'
-                );
-            }
-        }
-        
-        // Vérifier les concaténations
-        if (t.isBinaryExpression(premierArgument) && premierArgument.operator === '+') {
-            if (this.concatenationContientEntreeUtilisateur(premierArgument, contexteNoeud)) {
-                return this.creerVulnerabiliteInjectionSQL(
-                    appel,
-                    'concatenation',
-                    contexteNoeud,
-                    contexteAnalyse,
-                    'Donnée utilisateur concaténée dans une requête SQL'
-                );
-            }
-        }
-        
-        // Vérifier les appels de fonctions dangereuses
-        if (t.isCallExpression(premierArgument)) {
-            const nomFonction = this.obtenirNomMethode(premierArgument.callee);
-            if (this.estFonctionDangereuse(nomFonction)) {
-                return this.creerVulnerabiliteInjectionSQL(
-                    appel,
-                    'dangerous_function',
-                    contexteNoeud,
-                    contexteAnalyse,
-                    `Utilisation de fonction dangereuse "${nomFonction}" dans une requête SQL`
-                );
-            }
-        }
+        const [type, message] = t.isTemplateLiteral(requete)
+            ? ['template_literal', 'Donnée utilisateur insérée dans une requête SQL par un template literal']
+            : t.isBinaryExpression(requete) ? ['concatenation', 'Donnée utilisateur concaténée dans une requête SQL']
+            : t.isIdentifier(requete) ? ['identifier_taint', `Variable "${requete.name}" construite avec une donnée utilisateur, puis utilisée comme requête SQL`]
+            : ['identifier_taint', 'Requête SQL fournie par une donnée utilisateur'];
+        return this.creerVulnerabiliteInjectionSQL(appel, type, contexteNoeud, contexteAnalyse, message);
+    }
 
-        // Variables intermediaires potentiellement taintes
-        if (t.isIdentifier(premierArgument) && this.variableEstDangereuse(premierArgument.name, contexteNoeud)) {
-            return this.creerVulnerabiliteInjectionSQL(
-                appel,
-                'identifier_taint',
-                contexteNoeud,
-                contexteAnalyse,
-                `Variable "${premierArgument.name}" construite avec une donnée utilisateur, puis utilisée comme requête SQL`
-            );
-        }
-
-        return null;
+    /** Vrai si l'expression, ou la variable qu'elle désigne, contient du texte SQL */
+    private contientSQL(noeud: t.Node, contexteNoeud: NoeudAvecContexte): boolean {
+        const declaration = t.isIdentifier(noeud) ? contexteNoeud.chemin?.scope.getBinding(noeud.name)?.path.node : null;
+        const source = t.isVariableDeclarator(declaration) && declaration.init ? declaration.init : noeud;
+        let trouve = false;
+        t.traverseFast(source, (n) => {
+            const texte = t.isStringLiteral(n) ? n.value : t.isTemplateElement(n) ? n.value.raw : '';
+            trouve ||= /\b(SELECT|INSERT\s+INTO|UPDATE|DELETE\s+FROM|WHERE|ORDER\s+BY|DROP|CALL)\b/i.test(texte);
+        });
+        return trouve;
     }
 
     /**
@@ -267,7 +202,7 @@ export class RegleInjectionSQL implements RegleSecurite {
 
         // Vérifier si les expressions sont dangereuses
         for (const expression of template.expressions) {
-            if (this.expressionEstDangereuse(expression, contexteNoeud)) {
+            if (estEntreeUtilisateur(expression, contexteNoeud)) {
                 return this.creerVulnerabiliteInjectionSQL(
                     template,
                     'template_expression',
@@ -301,7 +236,7 @@ export class RegleInjectionSQL implements RegleSecurite {
         }
 
         // Vérifier si un des côtés contient de l'entrée utilisateur
-        if (this.concatenationContientEntreeUtilisateur(expression, contexteNoeud)) {
+        if (estEntreeUtilisateur(expression, contexteNoeud)) {
             return this.creerVulnerabiliteInjectionSQL(
                 expression,
                 'string_concatenation',
@@ -312,158 +247,6 @@ export class RegleInjectionSQL implements RegleSecurite {
         }
 
         return null;
-    }
-
-    /**
-     * Vérifie si une expression est dangereuse pour l'injection SQL
-     */
-    private expressionEstDangereuse(expression: t.Node, contexteNoeud: NoeudAvecContexte): boolean {
-        // Appel à une fonction du projet qui renvoie une entrée utilisateur : getId(req)
-        if (moteurTaintInterFonctions.appelRetourneEntree(expression, contexteNoeud)) {
-            return true;
-        }
-
-        // Identifiers (variables)
-        if (t.isIdentifier(expression)) {
-            return this.variableEstDangereuse(expression.name, contexteNoeud);
-        }
-        
-        // Member expressions (obj.prop)
-        if (t.isMemberExpression(expression)) {
-            const nomComplet = this.obtenirNomCompletMembre(expression);
-            return this.variableEstDangereuse(nomComplet, contexteNoeud);
-        }
-        
-        // Call expressions (fonctions)
-        if (t.isCallExpression(expression)) {
-            const nomFonction = this.obtenirNomMethode(expression.callee);
-            return this.estFonctionDangereuse(nomFonction);
-        }
-        
-        // Autres expressions (potentiellement dangereuses)
-        return true;
-    }
-
-    /**
-     * Vérifie si une variable est dangereuse
-     */
-    private variableEstDangereuse(nomVariable: string, contexteNoeud: NoeudAvecContexte): boolean {
-        const nomMinuscule = nomVariable.toLowerCase();
-
-        // Verifier les sources d'entree utilisateur
-        for (const source of this.sourcesEntreeUtilisateur) {
-            const sourceNorm = source.toLowerCase();
-            if (nomMinuscule === sourceNorm
-                || nomMinuscule.startsWith(sourceNorm + '.')
-                || nomMinuscule.startsWith(sourceNorm + '[')) {
-                return true;
-            }
-        }
-        
-        // Patterns courants — volontairement stricts pour éviter les faux positifs
-        const patternsDangereux = [
-            /user(input|data)/i,
-            /^(param|input)(s?)$/i,
-            /raw(query|sql|input)/i,
-            /unvalidated|untrusted|unsafe/i,
-            /from_(client|browser|frontend)/i
-        ];
-        
-        for (const pattern of patternsDangereux) {
-            if (pattern.test(nomMinuscule)) {
-                return true;
-            }
-        }
-        
-        // Vérifier dans la portée si la variable vient d'une source dangereuse
-        const declaration = contexteNoeud.portee.get(nomVariable);
-        if (declaration && t.isVariableDeclarator(declaration)) {
-            if (declaration.init) {
-                return this.valeurInitialeEstDangereuse(declaration.init, contexteNoeud);
-            }
-        }
-        
-        return false;
-    }
-
-    /**
-     * Vérifie si une valeur initiale est dangereuse
-     */
-    private valeurInitialeEstDangereuse(valeur: t.Node, contexteNoeud: NoeudAvecContexte): boolean {
-        // Appel à une fonction du projet qui renvoie une entrée utilisateur : getId(req)
-        if (moteurTaintInterFonctions.appelRetourneEntree(valeur, contexteNoeud)) {
-            return true;
-        }
-
-        if (t.isTemplateLiteral(valeur)) {
-            return this.templateContientExpressionsDangereuses(valeur, contexteNoeud);
-        }
-
-        if (t.isBinaryExpression(valeur) && valeur.operator === '+') {
-            return this.concatenationContientEntreeUtilisateur(valeur, contexteNoeud);
-        }
-
-        if (t.isCallExpression(valeur)) {
-            const nomFonction = this.obtenirNomMethode(valeur.callee);
-            return this.estFonctionDangereuse(nomFonction);
-        }
-
-        if (t.isMemberExpression(valeur)) {
-            const nomComplet = this.obtenirNomCompletMembre(valeur);
-            return this.variableEstDangereuse(nomComplet, contexteNoeud);
-        }
-
-        return false;
-    }
-    /**
-     * Vérifie si une concaténation contient de l'entrée utilisateur
-     */
-    private concatenationContientEntreeUtilisateur(
-        expression: t.BinaryExpression,
-        contexteNoeud: NoeudAvecContexte
-    ): boolean {
-        const analyserCote = (cote: t.Node): boolean => {
-            if (t.isStringLiteral(cote)) {
-                return false; // String littérale safe
-            }
-            
-            if (t.isIdentifier(cote)) {
-                return this.variableEstDangereuse(cote.name, contexteNoeud);
-            }
-            
-            if (t.isMemberExpression(cote)) {
-                const nomComplet = this.obtenirNomCompletMembre(cote);
-                return this.variableEstDangereuse(nomComplet, contexteNoeud);
-            }
-            
-            if (t.isBinaryExpression(cote) && cote.operator === '+') {
-                return this.concatenationContientEntreeUtilisateur(cote, contexteNoeud);
-            }
-            
-            if (t.isTemplateLiteral(cote)) {
-                return this.templateContientExpressionsDangereuses(cote, contexteNoeud);
-            }
-            
-            // Par défaut, considérer comme dangereux
-            return true;
-        };
-        
-        return analyserCote(expression.left) || analyserCote(expression.right);
-    }
-
-    /**
-     * Vérifie si un template contient des expressions dangereuses
-     */
-    private templateContientExpressionsDangereuses(
-        template: t.TemplateLiteral,
-        contexteNoeud: NoeudAvecContexte
-    ): boolean {
-        for (const expression of template.expressions) {
-            if (this.expressionEstDangereuse(expression, contexteNoeud)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     /**
@@ -539,27 +322,6 @@ export class RegleInjectionSQL implements RegleSecurite {
     }
 
     /**
-     * Obtient le nom complet d'une expression membre
-     */
-    private obtenirNomCompletMembre(membre: t.MemberExpression): string {
-        const parties: string[] = [];
-        
-        let noeudCourant: t.Node = membre;
-        while (t.isMemberExpression(noeudCourant)) {
-            if (t.isIdentifier(noeudCourant.property)) {
-                parties.unshift(noeudCourant.property.name);
-            }
-            noeudCourant = noeudCourant.object;
-        }
-        
-        if (t.isIdentifier(noeudCourant)) {
-            parties.unshift(noeudCourant.name);
-        }
-        
-        return parties.join('.');
-    }
-
-    /**
      * Vérifie si c'est une méthode de base de données (SQL brut uniquement)
      */
     private estMethodeBaseDonnees(nom: string): boolean {
@@ -583,15 +345,6 @@ export class RegleInjectionSQL implements RegleSecurite {
     private estMethodeRawDangereuse(nomMethode: string): boolean {
         const nomNormalise = nomMethode.toLowerCase();
         return this.methodesRawDangereuses.some((methode) => methode.toLowerCase() === nomNormalise);
-    }
-
-    /**
-     * Vérifie si une fonction retourne une valeur dangereuse pour SQL
-     */
-    private estFonctionDangereuse(nomFonction: string): boolean {
-        // Seulement les fonctions qui peuvent retourner une entrée utilisateur brute dans un contexte SQL
-        const fonctionsDangereuses = ['eval', 'format', 'sprintf', 'vsprintf'];
-        return fonctionsDangereuses.includes(nomFonction.toLowerCase());
     }
 
     /**

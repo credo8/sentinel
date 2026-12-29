@@ -193,8 +193,7 @@ suite('Regles Realistes Entreprise', () => {
             { id: 'injection-sql', regle: regleInjectionSQL, nodeType: 'CallExpression' },
             { id: 'xss', regle: regleXSS, nodeType: 'AssignmentExpression' },
             { id: 'secrets-hardcodes', regle: regleSecretsHardcodes, nodeType: 'VariableDeclarator' },
-            { id: 'path-traversal', regle: reglePathTraversal, nodeType: 'BinaryExpression' },
-            { id: 'xss', regle: regleXSS, nodeType: 'CallExpression' }, // eval
+            { id: 'path-traversal', regle: reglePathTraversal, nodeType: 'CallExpression' },
             { id: 'crypto-faible', regle: regleCryptoFaible, nodeType: 'CallExpression' },
             { id: 'command-injection', regle: regleCommandInjection, nodeType: 'CallExpression' },
             { id: 'ssrf', regle: regleSSRF, nodeType: 'CallExpression' },

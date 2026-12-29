@@ -9,7 +9,7 @@ import {
     RessourceApprentissage
 } from '../types/Vulnerabilite';
 import { NoeudAvecContexte } from '../analyseur/ParseurAST';
-import { moteurTaintInterFonctions } from '../analyseur/MoteurTaintInterFonctions';
+import { estEntreeUtilisateur } from '../analyseur/MoteurTaintInterFonctions';
 import { ContexteAnalyse } from '../types/Vulnerabilite';
 
 /**
@@ -226,35 +226,6 @@ export class RegleCommandInjection implements RegleSecurite {
     ];
 
     // -------------------------------------------------------------------------
-    // Sources d'entrée utilisateur contrôlables
-    // -------------------------------------------------------------------------
-
-    private readonly sourcesRequete = [
-        'req.params', 'req.query', 'req.body', 'req.headers', 'req.cookies',
-        'request.params', 'request.query', 'request.body', 'request.headers',
-        'ctx.params', 'ctx.query', 'ctx.request.body',
-        'event.body', 'event.pathParameters', 'event.queryStringParameters'
-    ];
-
-    private readonly sourcesCLI = [
-        'process.argv'
-    ];
-
-    /** Noms de variables heuristiques indiquant une entrée potentiellement contrôlée */
-    private readonly nomsVariablesSuspects = [
-        /^(cmd|command|commande|shellCmd|shellCommand|userCmd|userCommand)s?$/i,
-        /^(payload|rawArg|arg|input|userInput|param|query|body)s?$/i,
-        /^(script|expression|code|eval|exec|run)s?$/i,
-        /^(filename|file|path|module|plugin)s?$/i
-    ];
-
-    /** Fonctions retournant clairement une entrée utilisateur */
-    private readonly fonctionsSourceEntree = [
-        'readline', 'readlineSync', 'prompt', 'getInput', 'getUserInput',
-        'question', 'getParam', 'getQuery', 'getBody', 'readInput'
-    ];
-
-    // -------------------------------------------------------------------------
     // Méthode principale d'analyse
     // -------------------------------------------------------------------------
 
@@ -268,6 +239,11 @@ export class RegleCommandInjection implements RegleSecurite {
             const vuln = this.analyserTemplateLiteralCommande(noeud, contexteNoeud, contexteAnalyse);
             if (vuln) { vulns.push(vuln); }
             return vulns;
+        }
+
+        if (t.isNewExpression(noeud)) {
+            const vuln = this.analyserNewFunction(noeud, contexteNoeud, contexteAnalyse);
+            return vuln ? [vuln] : [];
         }
 
         if (!t.isCallExpression(noeud)) {
@@ -285,10 +261,6 @@ export class RegleCommandInjection implements RegleSecurite {
         // --- vm.runInNewContext(), vm.runInThisContext() ---
         const vulnVm = this.analyserVmRun(appel, nomMethode, nomComplet, contexteNoeud, contexteAnalyse);
         if (vulnVm) { vulns.push(vulnVm); return vulns; }
-
-        // --- new Function(userInput) ---
-        const vulnNewFunction = this.analyserNewFunction(noeud, contexteNoeud, contexteAnalyse);
-        if (vulnNewFunction) { vulns.push(vulnNewFunction); return vulns; }
 
         // --- util.promisify(exec)(cmd) ---
         const vulnPromisify = this.analyserUtilPromisify(appel, nomComplet, contexteNoeud, contexteAnalyse);
@@ -324,7 +296,7 @@ export class RegleCommandInjection implements RegleSecurite {
             if (t.isSpreadElement(arg) || t.isArgumentPlaceholder(arg)) { return null; }
             // eval("string_fixe") est mauvaise pratique mais pas une injection
             if (t.isStringLiteral(arg)) { return null; }
-            if (!this.expressionEstDangereuse(arg, contexteNoeud)) { return null; }
+            if (!estEntreeUtilisateur(arg, contexteNoeud)) { return null; }
 
             return this.creerVulnerabiliteCommande(
                 appel, 'eval_dynamique',
@@ -341,7 +313,7 @@ export class RegleCommandInjection implements RegleSecurite {
             // Forme dangereuse uniquement si le 1er argument est une string dynamique
             if (!t.isStringLiteral(arg) &&
                 (t.isTemplateLiteral(arg) || t.isBinaryExpression(arg) || t.isIdentifier(arg) || t.isMemberExpression(arg))) {
-                if (this.expressionEstDangereuse(arg, contexteNoeud)) {
+                if (estEntreeUtilisateur(arg, contexteNoeud)) {
                     return this.creerVulnerabiliteCommande(
                         appel, 'settimeout_string',
                         `${nomMethode}() utilisé avec une chaîne dynamique (forme dépréciée équivalente à eval)`,
@@ -380,7 +352,7 @@ export class RegleCommandInjection implements RegleSecurite {
         const arg = appel.arguments[0];
         if (t.isSpreadElement(arg) || t.isArgumentPlaceholder(arg)) { return null; }
         if (t.isStringLiteral(arg)) { return null; }
-        if (!this.expressionEstDangereuse(arg, contexteNoeud)) { return null; }
+        if (!estEntreeUtilisateur(arg, contexteNoeud)) { return null; }
 
         return this.creerVulnerabiliteCommande(
             appel, 'vm_run',
@@ -408,7 +380,7 @@ export class RegleCommandInjection implements RegleSecurite {
         const dernierArg = newExpr.arguments[newExpr.arguments.length - 1];
         if (t.isSpreadElement(dernierArg) || t.isArgumentPlaceholder(dernierArg)) { return null; }
         if (t.isStringLiteral(dernierArg)) { return null; }
-        if (!this.expressionEstDangereuse(dernierArg, contexteNoeud)) { return null; }
+        if (!estEntreeUtilisateur(dernierArg, contexteNoeud)) { return null; }
 
         return this.creerVulnerabiliteCommande(
             newExpr, 'new_function',
@@ -454,7 +426,7 @@ export class RegleCommandInjection implements RegleSecurite {
         const argCommande = appel.arguments[0];
         if (t.isSpreadElement(argCommande) || t.isArgumentPlaceholder(argCommande)) { return null; }
         if (t.isStringLiteral(argCommande)) { return null; }
-        if (!this.expressionEstDangereuse(argCommande, contexteNoeud)) { return null; }
+        if (!estEntreeUtilisateur(argCommande, contexteNoeud)) { return null; }
 
         return this.creerVulnerabiliteCommande(
             appel, 'util_promisify_exec',
@@ -484,7 +456,7 @@ export class RegleCommandInjection implements RegleSecurite {
                 // Avec shell: true, TOUS les arguments (y compris l'array args) sont dangereux
                 const argsDangereux = appel.arguments.some((arg) => {
                     if (t.isSpreadElement(arg) || t.isArgumentPlaceholder(arg)) { return false; }
-                    return this.expressionEstDangereuse(arg, contexteNoeud);
+                    return estEntreeUtilisateur(arg, contexteNoeud);
                 });
 
                 if (argsDangereux) {
@@ -503,7 +475,7 @@ export class RegleCommandInjection implements RegleSecurite {
                 return null;
             }
             if (t.isStringLiteral(argCommande)) { return null; }
-            if (!this.expressionEstDangereuse(argCommande, contexteNoeud)) { return null; }
+            if (!estEntreeUtilisateur(argCommande, contexteNoeud)) { return null; }
 
             return this.creerVulnerabiliteCommande(
                 appel, sink.type,
@@ -526,7 +498,7 @@ export class RegleCommandInjection implements RegleSecurite {
         // Template literal sans expression → pas vulnérable
         if (t.isTemplateLiteral(argCommande) && argCommande.expressions.length === 0) { return null; }
 
-        if (!this.expressionEstDangereuse(argCommande, contexteNoeud)) { return null; }
+        if (!estEntreeUtilisateur(argCommande, contexteNoeud)) { return null; }
 
         const typeDetecte = this.determinerTypeDetaille(argCommande, sink.type);
         const confidence = t.isTemplateLiteral(argCommande) ? 95
@@ -554,7 +526,7 @@ export class RegleCommandInjection implements RegleSecurite {
         if (noeud.expressions.length === 0) { return null; }
 
         const aDangereuseExpression = noeud.expressions.some(e =>
-            t.isExpression(e) && this.expressionEstDangereuse(e, contexteNoeud)
+            t.isExpression(e) && estEntreeUtilisateur(e, contexteNoeud)
         );
         if (!aDangereuseExpression) { return null; }
 
@@ -570,90 +542,6 @@ export class RegleCommandInjection implements RegleSecurite {
             'des données utilisateur non validées sont incluses dans la commande',
             'CRITIQUE', 90, contexteNoeud, contexteAnalyse
         );
-    }
-
-    // -------------------------------------------------------------------------
-    // Détection des entrées utilisateur contrôlables
-    // -------------------------------------------------------------------------
-
-    private expressionEstDangereuse(
-        expr: t.Node,
-        contexteNoeud: NoeudAvecContexte
-    ): boolean {
-        // Appel à une fonction du projet qui renvoie une entrée utilisateur : getId(req)
-        if (moteurTaintInterFonctions.appelRetourneEntree(expr, contexteNoeud)) {
-            return true;
-        }
-
-        // Littéraux statiques → jamais dangereux
-        if (t.isStringLiteral(expr) || t.isNumericLiteral(expr) ||
-            t.isBooleanLiteral(expr) || t.isNullLiteral(expr)) {
-            return false;
-        }
-
-        // Template literal avec expressions dynamiques
-        if (t.isTemplateLiteral(expr)) {
-            return expr.expressions.length > 0 && expr.expressions.some(e =>
-                t.isExpression(e) && this.expressionEstDangereuse(e, contexteNoeud)
-            );
-        }
-
-        // Concaténation de chaînes — toujours suspect si une partie vient de l'utilisateur
-        if (t.isBinaryExpression(expr) && expr.operator === '+') {
-            return this.expressionEstDangereuse(expr.left, contexteNoeud) ||
-                   this.expressionEstDangereuse(expr.right, contexteNoeud);
-        }
-
-        // Accès membre : req.query.cmd, process.argv[2], etc.
-        if (t.isMemberExpression(expr)) {
-            const nomComplet = this.obtenirNomCompletMembre(expr);
-            if (this.sourcesRequete.some(s => nomComplet.startsWith(s))) { return true; }
-            if (this.sourcesCLI.some(s => nomComplet.startsWith(s))) { return true; }
-            // process.env.* peut être injecté via l'environnement
-            if (nomComplet.startsWith('process.env.')) { return true; }
-        }
-
-        // Identifiant : variable issue de l'utilisateur ou nom suspect
-        if (t.isIdentifier(expr)) {
-            const nom = expr.name;
-            if (this.nomsVariablesSuspects.some(p => p.test(nom))) { return true; }
-
-            // Remonter à la déclaration pour suivi de flux
-            const declaration = contexteNoeud.portee.get(nom);
-            if (declaration && t.isVariableDeclarator(declaration) && declaration.init) {
-                const init = declaration.init;
-                // Déjà passé par une whitelist (vérification explicite) → ok
-                if (this.declarationPasseParWhitelist(declaration)) { return false; }
-                return this.expressionEstDangereuse(init, contexteNoeud);
-            }
-        }
-
-        // Appel de fonction retournant une entrée utilisateur
-        if (t.isCallExpression(expr)) {
-            const nomAppel = this.obtenirNomMethode(expr.callee).toLowerCase();
-            if (this.fonctionsSourceEntree.some(f => nomAppel.includes(f.toLowerCase()))) {
-                return true;
-            }
-            // Appel avec arguments eux-mêmes dangereux (ex: format(cmd, userInput))
-            return expr.arguments.some(arg =>
-                !t.isSpreadElement(arg) && !t.isArgumentPlaceholder(arg) &&
-                t.isExpression(arg) && this.expressionEstDangereuse(arg, contexteNoeud)
-            );
-        }
-
-        // Expression conditionnelle : userInput ? cmd1 : cmd2
-        if (t.isConditionalExpression(expr)) {
-            return this.expressionEstDangereuse(expr.consequent, contexteNoeud) ||
-                   this.expressionEstDangereuse(expr.alternate, contexteNoeud);
-        }
-
-        // Opérateur logique : a || b → si a est dangereux
-        if (t.isLogicalExpression(expr)) {
-            return this.expressionEstDangereuse(expr.left, contexteNoeud) ||
-                   this.expressionEstDangereuse(expr.right, contexteNoeud);
-        }
-
-        return false;
     }
 
     // -------------------------------------------------------------------------
@@ -683,22 +571,6 @@ export class RegleCommandInjection implements RegleSecurite {
                 }
             }
         }
-        return false;
-    }
-
-    // -------------------------------------------------------------------------
-    // Détection d'une whitelist explicite
-    // -------------------------------------------------------------------------
-
-    private declarationPasseParWhitelist(declaration: t.VariableDeclarator): boolean {
-        if (!declaration.init) { return false; }
-        const init = declaration.init;
-        // Pattern : WHITELIST[userInput] ou ALLOWED_COMMANDS[cmd]
-        if (t.isMemberExpression(init)) {
-            const nomObjet = t.isIdentifier(init.object) ? init.object.name.toUpperCase() : '';
-            if (/WHITELIST|ALLOWLIST|ALLOWED|SAFE_/.test(nomObjet)) { return true; }
-        }
-        // Pattern : Object.values(WHITELIST).includes(cmd) → pas directement une déclaration
         return false;
     }
 

@@ -3,7 +3,7 @@
 import * as babelParser from '@babel/parser';
 import traverse, { NodePath } from '@babel/traverse';
 import * as t from '@babel/types';
-import * as vscode from 'vscode';
+import type * as vscode from 'vscode';
 
 /**
  * Options de parsing pour Babel adaptées à JavaScript/TypeScript moderne

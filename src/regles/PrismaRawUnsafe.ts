@@ -10,7 +10,7 @@ import {
     Vulnerabilite
 } from '../types/Vulnerabilite';
 import { NoeudAvecContexte } from '../analyseur/ParseurAST';
-import { moteurTaintInterFonctions } from '../analyseur/MoteurTaintInterFonctions';
+import { estConstante, estEntreeUtilisateur } from '../analyseur/MoteurTaintInterFonctions';
 
 // ---------------------------------------------------------------------------
 // Types internes
@@ -107,52 +107,6 @@ export class ReglePrismaRawUnsafe implements RegleSecurite {
         }
     ];
 
-    /** Sources d'entrée utilisateur connues */
-    private readonly sourcesEntreeUtilisateur = [
-        // Express / Fastify / Koa
-        'req.params', 'req.query', 'req.body', 'req.headers', 'req.cookies',
-        'request.params', 'request.query', 'request.body', 'request.headers',
-        'ctx.params', 'ctx.query', 'ctx.body', 'ctx.request.body',
-        // NestJS (paramètres injectés)
-        'dto', 'body', 'query', 'param',
-        // Noms courants de variables d'entrée
-        'userInput', 'user_input', 'input', 'data', 'payload',
-        'searchQuery', 'searchTerm', 'filterValue', 'filter',
-        'tableName', 'columnName', 'fieldName',
-        'sortBy', 'orderBy', 'groupBy', 'whereClause'
-    ];
-
-    /** Patterns de noms indiquant une entrée dangereuse */
-    private readonly patternsNomsDangereux = [
-        /^req\./i,
-        /^request\./i,
-        /^ctx\./i,
-        /input$/i,
-        /query$/i,
-        /param(s)?$/i,
-        /body$/i,
-        /user(data|input)?$/i,
-        /unsafe/i,
-        /raw(sql|query|input)?$/i,
-        /unvalidated/i,
-        /untrusted/i,
-        /dynamic(table|field|column)?$/i,
-        /external/i,
-        /from(client|user|browser|api)$/i
-    ];
-
-    /** Patterns de noms indiquant une valeur sécurisée (réduction des faux positifs) */
-    private readonly patternsNomsSecurises = [
-        /^sanitized/i,
-        /^validated/i,
-        /^safe/i,
-        /^clean/i,
-        /^escaped/i,
-        /whitelist/i,
-        /allowlist/i,
-        /^literal$/i
-    ];
-
     // -----------------------------------------------------------------------
     // Point d'entrée principal
     // -----------------------------------------------------------------------
@@ -182,12 +136,6 @@ export class ReglePrismaRawUnsafe implements RegleSecurite {
             vulnerabilites.push(vulnDynamicModel);
         }
 
-        // 4. Détecter prisma.$executeRaw ou $queryRaw avec Prisma.raw() imbriqué
-        const vulnExecuteRawAvecRaw = this.analyserExecuteRawAvecPrismaRaw(appel, contexteNoeud, contexteAnalyse);
-        if (vulnExecuteRawAvecRaw) {
-            vulnerabilites.push(vulnExecuteRawAvecRaw);
-        }
-
         return vulnerabilites;
     }
 
@@ -205,93 +153,28 @@ export class ReglePrismaRawUnsafe implements RegleSecurite {
         contexteNoeud: NoeudAvecContexte,
         contexteAnalyse: ContexteAnalyse
     ): Vulnerabilite[] {
-        const vulnerabilites: Vulnerabilite[] = [];
-
         const nomMethode = this.obtenirNomMethode(appel.callee);
         const patternTrouve = this.methodesDangereuses.find(p => p.methode === nomMethode);
+        const requete = appel.arguments[0];
+        if (!patternTrouve || !requete || estConstante(requete, contexteNoeud)) { return []; }
 
-        if (!patternTrouve) {
-            return vulnerabilites;
-        }
+        const lecture = nomMethode === '$queryRawUnsafe';
+        const [type, forme]: [TypePrismaVuln, string] = t.isTemplateLiteral(requete)
+            ? [lecture ? 'queryRawUnsafe_template' : 'executeRawUnsafe_template', 'un template literal']
+            : t.isBinaryExpression(requete) ? ['queryRawUnsafe_concat', 'une concaténation']
+            : ['queryRawUnsafe_direct', 'une variable'];
 
-        if (appel.arguments.length === 0) {
-            return vulnerabilites;
-        }
-
-        const premierArgument = appel.arguments[0];
-
-        // Cas 1 : Identifiant ou expression membre — variable potentiellement utilisateur
-        if (t.isIdentifier(premierArgument) || t.isMemberExpression(premierArgument)) {
-            const nomVar = this.obtenirNomComplet(premierArgument);
-            if (this.estSourceDangereuseVariable(nomVar, contexteNoeud, contexteAnalyse)) {
-                vulnerabilites.push(
-                    this.creerVulnerabiliteInterne(
-                        appel, 'queryRawUnsafe_direct', contexteNoeud, contexteAnalyse,
-                        `${patternTrouve.methode}() appelé avec la variable '${nomVar}' — ` +
-                        'cette variable semble contenir des données utilisateur non paramétrées',
-                        patternTrouve.severite, patternTrouve.cvss
-                    )
-                );
-            }
-            return vulnerabilites;
-        }
-
-        // Cas 2 : Template literal — interpolation directe dans la requête SQL
-        if (t.isTemplateLiteral(premierArgument)) {
-            if (premierArgument.expressions.length > 0) {
-                const expressionsDangereuses = premierArgument.expressions.filter(expr =>
-                    this.expressionEstDangereuse(expr, contexteNoeud, contexteAnalyse)
-                );
-                if (expressionsDangereuses.length > 0) {
-                    const typeVuln: TypePrismaVuln = nomMethode === '$queryRawUnsafe'
-                        ? 'queryRawUnsafe_template'
-                        : 'executeRawUnsafe_template';
-                    vulnerabilites.push(
-                        this.creerVulnerabiliteInterne(
-                            appel, typeVuln, contexteNoeud, contexteAnalyse,
-                            `${nomMethode}() avec template literal interpolant des données utilisateur — ` +
-                            'les expressions ${...} sont insérées verbatim dans le SQL, sans paramétisation',
-                            patternTrouve.severite, patternTrouve.cvss
-                        )
-                    );
-                }
-            }
-            return vulnerabilites;
-        }
-
-        // Cas 3 : Concaténation de chaînes via l'opérateur +
-        if (t.isBinaryExpression(premierArgument) && premierArgument.operator === '+') {
-            if (this.concatenationContientEntreeUtilisateur(premierArgument, contexteNoeud, contexteAnalyse)) {
-                vulnerabilites.push(
-                    this.creerVulnerabiliteInterne(
-                        appel, 'queryRawUnsafe_concat', contexteNoeud, contexteAnalyse,
-                        `${nomMethode}() avec concaténation de chaînes contenant des données utilisateur — ` +
-                        'construire une requête SQL par concaténation est un anti-pattern classique d\'injection',
-                        patternTrouve.severite, patternTrouve.cvss
-                    )
-                );
-            }
-            return vulnerabilites;
-        }
-
-        // Cas 4 : Appel de fonction retournant potentiellement une chaîne dynamique
-        if (t.isCallExpression(premierArgument)) {
-            const nomFn = this.obtenirNomMethode(premierArgument.callee);
-            const patternsConstructeurs = [/build/i, /construct/i, /compose/i, /make/i, /generate/i, /format/i, /assemble/i];
-            if (patternsConstructeurs.some(p => p.test(nomFn))) {
-                vulnerabilites.push(
-                    this.creerVulnerabiliteInterne(
-                        appel, 'queryRawUnsafe_direct', contexteNoeud, contexteAnalyse,
-                        `${nomMethode}() reçoit le résultat de '${nomFn}()' — ` +
-                        'si cette fonction construit une chaîne SQL dynamique avec des données utilisateur, ' +
-                        'une injection SQL est possible',
-                        'HAUTE', 8.5
-                    )
-                );
-            }
-        }
-
-        return vulnerabilites;
+        return [estEntreeUtilisateur(requete, contexteNoeud)
+            ? this.creerVulnerabiliteInterne(
+                appel, type, contexteNoeud, contexteAnalyse,
+                `${nomMethode}() exécute ${forme} contenant une donnée utilisateur, insérée telle quelle dans le SQL`,
+                patternTrouve.severite, patternTrouve.cvss
+            )
+            : this.creerVulnerabiliteInterne(
+                appel, type, contexteNoeud, contexteAnalyse,
+                `${nomMethode}() exécute ${forme} construite à l'exécution : vérifiez qu'aucune partie ne vient de l'utilisateur`,
+                'MOYENNE', 5.5
+            )];
     }
 
     /**
@@ -315,34 +198,19 @@ export class ReglePrismaRawUnsafe implements RegleSecurite {
         }
 
         const argument = appel.arguments[0];
+        if (estConstante(argument, contexteNoeud)) { return null; }
 
-        // Prisma.raw() avec un littéral statique court est généralement acceptable
-        if (t.isStringLiteral(argument)) {
-            if (!this.chaineLitteraleEstSuspecte(argument.value)) {
-                return null;
-            }
-        }
-
-        // Avec un identifiant ou une expression membre : toujours signaler
-        if (t.isIdentifier(argument) || t.isMemberExpression(argument)) {
-            const nomVar = this.obtenirNomComplet(argument);
-            return this.creerVulnerabiliteInterne(
+        return estEntreeUtilisateur(argument, contexteNoeud)
+            ? this.creerVulnerabiliteInterne(
                 appel, 'prisma_raw_call', contexteNoeud, contexteAnalyse,
-                `Prisma.raw('${nomVar}') détecté — Prisma.raw() contourne complètement la ` +
-                'paramétisation Prisma et insère la valeur verbatim dans la requête SQL. ' +
-                'Si cette variable est contrôlée par l\'utilisateur, une injection SQL est certaine.',
+                'Prisma.raw() insère une donnée utilisateur telle quelle dans la requête SQL, sans paramétrage',
                 'CRITIQUE', 9.8
+            )
+            : this.creerVulnerabiliteInterne(
+                appel, 'prisma_raw_call', contexteNoeud, contexteAnalyse,
+                'Prisma.raw() reçoit une valeur construite à l\'exécution : n\'y passez que des valeurs d\'une liste autorisée',
+                'MOYENNE', 5.5
             );
-        }
-
-        // Template literal ou expression complexe avec Prisma.raw()
-        return this.creerVulnerabiliteInterne(
-            appel, 'prisma_raw_call', contexteNoeud, contexteAnalyse,
-            'Prisma.raw() avec une valeur dynamique — cette fonction contourne la ' +
-            'paramétisation Prisma et permet une injection SQL directe. ' +
-            'Utiliser uniquement Prisma.raw() avec des valeurs statiques de liste blanche.',
-            'CRITIQUE', 9.8
-        );
     }
 
     /**
@@ -392,7 +260,7 @@ export class ReglePrismaRawUnsafe implements RegleSecurite {
             return null;
         }
 
-        if (this.estSourceDangereuseVariable(nomCle, contexteNoeud, contexteAnalyse)) {
+        if (estEntreeUtilisateur(cle, contexteNoeud)) {
             const nomMethodeORM = this.obtenirNomMethode(callee);
             return this.creerVulnerabiliteInterne(
                 appel, 'dynamic_model_access', contexteNoeud, contexteAnalyse,
@@ -407,188 +275,11 @@ export class ReglePrismaRawUnsafe implements RegleSecurite {
     }
 
     /**
-     * Détecte prisma.$executeRaw(Prisma.sql`... ${Prisma.raw(userInput)} ...`)
-     * et prisma.$queryRaw(Prisma.sql`...`) avec Prisma.raw() à l'intérieur.
-     * L'utilisation de Prisma.raw() dans un template normalement sécurisé annule
-     * la protection pour le fragment concerné.
-     */
-    private analyserExecuteRawAvecPrismaRaw(
-        appel: t.CallExpression,
-        contexteNoeud: NoeudAvecContexte,
-        contexteAnalyse: ContexteAnalyse
-    ): Vulnerabilite | null {
-        const nomMethode = this.obtenirNomMethode(appel.callee);
-        if (nomMethode !== '$executeRaw' && nomMethode !== '$queryRaw') {
-            return null;
-        }
-
-        for (const arg of appel.arguments) {
-            if (this.argumentContientPrismaRaw(arg)) {
-                return this.creerVulnerabiliteInterne(
-                    appel, 'executeRaw_with_prisma_raw', contexteNoeud, contexteAnalyse,
-                    `${nomMethode}() utilise Prisma.raw() dans ses arguments — ` +
-                    'même si $executeRaw et $queryRaw avec tagged template literals sont normalement ' +
-                    'sécurisés, l\'insertion de Prisma.raw() à l\'intérieur contourne la ' +
-                    'paramétisation pour le fragment concerné',
-                    'CRITIQUE', 9.1
-                );
-            }
-        }
-
-        return null;
-    }
-
-    // -----------------------------------------------------------------------
-    // Helpers d'analyse
-    // -----------------------------------------------------------------------
-
-    /**
-     * Détermine si une expression contient de l'entrée utilisateur
-     */
-    private expressionEstDangereuse(
-        expr: t.Node,
-        contexteNoeud: NoeudAvecContexte,
-        contexteAnalyse: ContexteAnalyse
-    ): boolean {
-        // Appel à une fonction du projet qui renvoie une entrée utilisateur : getId(req)
-        if (moteurTaintInterFonctions.appelRetourneEntree(expr, contexteNoeud)) {
-            return true;
-        }
-
-        if (t.isIdentifier(expr)) {
-            return this.estSourceDangereuseVariable(expr.name, contexteNoeud, contexteAnalyse);
-        }
-        if (t.isMemberExpression(expr)) {
-            return this.estSourceDangereuseVariable(this.obtenirNomComplet(expr), contexteNoeud, contexteAnalyse);
-        }
-        if (t.isCallExpression(expr)) {
-            const nom = this.obtenirNomComplet(expr.callee);
-            return this.estSourceDangereuseVariable(nom, contexteNoeud, contexteAnalyse);
-        }
-        if (t.isBinaryExpression(expr) && expr.operator === '+') {
-            return this.concatenationContientEntreeUtilisateur(expr, contexteNoeud, contexteAnalyse);
-        }
-        if (t.isTemplateLiteral(expr)) {
-            return expr.expressions.some(e => this.expressionEstDangereuse(e, contexteNoeud, contexteAnalyse));
-        }
-        return false;
-    }
-
-    /**
-     * Vérifie si une concaténation binaire contient de l'entrée utilisateur
-     */
-    private concatenationContientEntreeUtilisateur(
-        expr: t.BinaryExpression,
-        contexteNoeud: NoeudAvecContexte,
-        contexteAnalyse: ContexteAnalyse
-    ): boolean {
-        const verifierCote = (noeud: t.Node): boolean => {
-            if (t.isBinaryExpression(noeud) && noeud.operator === '+') {
-                return this.concatenationContientEntreeUtilisateur(noeud, contexteNoeud, contexteAnalyse);
-            }
-            return this.expressionEstDangereuse(noeud, contexteNoeud, contexteAnalyse);
-        };
-        return verifierCote(expr.left) || verifierCote(expr.right);
-    }
-
-    /**
-     * Vérifie si un noeud AST contient récursivement un appel à Prisma.raw()
-     */
-    private argumentContientPrismaRaw(noeud: t.Node): boolean {
-        if (t.isCallExpression(noeud)) {
-            if (this.obtenirNomMethode(noeud.callee) === 'raw' && this.obtenirNomObjet(noeud.callee) === 'Prisma') {
-                return true;
-            }
-            for (const arg of noeud.arguments) {
-                if (this.argumentContientPrismaRaw(arg)) {
-                    return true;
-                }
-            }
-        }
-        if (t.isTemplateLiteral(noeud)) {
-            for (const expr of noeud.expressions) {
-                if (this.argumentContientPrismaRaw(expr)) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    /**
-     * Détermine si un nom de variable indique une source d'entrée utilisateur.
-     * Combine vérification directe, patterns de noms et analyse de portée.
-     */
-    private estSourceDangereuseVariable(
-        nomVariable: string,
-        contexteNoeud: NoeudAvecContexte,
-        contexteAnalyse: ContexteAnalyse
-    ): boolean {
-        const nomMin = nomVariable.toLowerCase();
-
-        // Noms sécurisés — ne pas signaler
-        for (const pattern of this.patternsNomsSecurises) {
-            if (pattern.test(nomMin)) {
-                return false;
-            }
-        }
-
-        // Sources d'entrée directes (req.body, req.query, etc.)
-        for (const source of this.sourcesEntreeUtilisateur) {
-            if (nomMin.startsWith(source.toLowerCase()) || nomMin === source.toLowerCase()) {
-                return true;
-            }
-        }
-
-        // Patterns de noms dangereux
-        for (const pattern of this.patternsNomsDangereux) {
-            if (pattern.test(nomVariable)) {
-                return true;
-            }
-        }
-
-        // Analyse de portée : la variable est-elle initialisée depuis une source dangereuse ?
-        const declaration = contexteNoeud.portee.get(nomVariable);
-        if (declaration && t.isVariableDeclarator(declaration) && declaration.init) {
-            if (this.expressionEstDangereuse(declaration.init, contexteNoeud, contexteAnalyse)) {
-                return true;
-            }
-        }
-
-        // Détection des mutations via += dans le code source.
-        // Couvre le pattern :  let sql = `SELECT...`; sql += ` AND cat='${category}'`;
-        // La portée ne voit que l'initialisation statique, pas les assignations suivantes.
-        const ligne = contexteNoeud.position.debut.ligne;
-        const lignes = contexteAnalyse.contenu.split('\n');
-        const debut = Math.max(0, ligne - 40);
-        const bloc = lignes.slice(debut, ligne).join('\n');
-        const escaped = nomVariable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        // sql += `...${var}...`  ou  sql += "..." + var
-        const mutationAvecInterpolation = new RegExp(
-            `\\b${escaped}\\s*\\+=\\s*[^\n]*(?:\\$\\{|['"\`]\\s*\\+\\s*[A-Za-z_$])`,
-            'm'
-        );
-        if (mutationAvecInterpolation.test(bloc)) {
-            return true;
-        }
-
-        return false;
-    }
-
-    /**
      * Vérifie si un nom correspond à une instance Prisma Client
      */
     private estInstancePrisma(nom: string): boolean {
         const patternsInstance = [/^prisma$/i, /^db$/i, /^client$/i, /^prismaClient$/i, /^prismadb$/i];
         return patternsInstance.some(p => p.test(nom));
-    }
-
-    /**
-     * Vérifie si un littéral de chaîne contient des fragments SQL potentiellement dangereux
-     */
-    private chaineLitteraleEstSuspecte(valeur: string): boolean {
-        const fragmentsSQL = [/select\s/i, /insert\s/i, /update\s/i, /delete\s/i, /drop\s/i, /--/, /;/];
-        return fragmentsSQL.some(p => p.test(valeur));
     }
 
     // -----------------------------------------------------------------------
